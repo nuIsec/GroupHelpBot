@@ -14,22 +14,24 @@ final class ProfanityLibrary
     /** @var list<string> */
     private const ENGLISH_OFFENSIVE = [
         'fuck', 'fucker', 'fucking', 'motherfucker', 'bitch', 'bitches', 'asshole',
-        'bastard', 'dickhead', 'cocksucker', 'cunt', 'whore', 'slut', 'retard',
-        'faggot', 'nigger', 'nigga', 'shithead', 'bullshit', 'dumbass', 'jackass',
-        'porn', 'xxx', 'sexvideo', 'nudes', 'onlyfans',
+        'bastard', 'dick', 'dickhead', 'cock', 'cocksucker', 'cunt', 'whore', 'slut',
+        'retard', 'faggot', 'nigger', 'nigga', 'shit', 'bullshit', 'shithead',
+        'dumbass', 'jackass', 'pussy', 'wanker', 'twat', 'porn', 'xxx',
+        'sexvideo', 'nudes', 'onlyfans',
     ];
 
     /** @var list<string> */
     private const ARABIC_OFFENSIVE = [
-        'كسمك', 'كس امك', 'شرموط', 'شرموطة', 'منيوك', 'عرص', 'قحبة', 'قحبه',
-        'ابن الكلب', 'ابن الشرموطة', 'خول', 'متناك', 'طيز', 'زب', 'زبي', 'كس',
-        'نيك', 'انيك', 'يا كلب', 'يا حيوان', 'لعنة الله', 'سكس', 'اباحي',
+        'كسمك', 'كس امك', 'شرموط', 'شرموطه', 'منيوك', 'عرص', 'قحبه',
+        'ابن الكلب', 'بنت الكلب', 'ابن الشرموطه', 'خول', 'متناك', 'طيز', 'زبي',
+        'انيك', 'تنيك', 'ينيك', 'يا كلب', 'يا حيوان', 'يا حمار', 'كلب ابن كلب',
+        'ديوث', 'مخنث', 'عاهره', 'فاجره', 'لوطي', 'لعنه الله', 'يلعن', 'سكس', 'اباحي',
     ];
 
     /** @var list<string> */
     private const MULTILINGUAL_OFFENSIVE = [
         // Russian
-        'блядь', 'блять', 'сука', 'пиздец', 'хуй', 'ебать', 'нахуй', 'мудак', 'пидор',
+        'блядь', 'блять', 'сука', 'пиздец', 'хуй', 'ебать', 'нахуй', 'мудак', 'пидор', 'гандон',
         // Spanish
         'puta', 'puto', 'mierda', 'cabron', 'pendejo', 'gilipollas', 'maricon', 'hijo de puta',
         // Indonesian
@@ -85,28 +87,37 @@ final class ProfanityLibrary
         }
 
         $normalized = $checkObfuscated ? self::normalize($text) : mb_strtolower($text, 'UTF-8');
-        // Also prepare a punctuation-stripped variant to catch f*u*c*k or f.u.c.k
         $stripped = $checkObfuscated ? (string) preg_replace('/[*_.\-~|]+/u', '', $normalized) : $normalized;
 
-        $dictionaries = [];
         if ($checkEnglish) {
-            $dictionaries = array_merge($dictionaries, self::ENGLISH_OFFENSIVE);
-        }
-        if ($checkArabic) {
-            $dictionaries = array_merge($dictionaries, self::ARABIC_OFFENSIVE);
-        }
-        if ($checkMulti) {
-            $dictionaries = array_merge($dictionaries, self::MULTILINGUAL_OFFENSIVE);
+            foreach (self::ENGLISH_OFFENSIVE as $term) {
+                $pattern = '/(?:^|\P{L})' . preg_quote($term, '/') . '(?:\P{L}|$)/u';
+                if (preg_match($pattern, $normalized) === 1 || ($checkObfuscated && preg_match($pattern, $stripped) === 1)) {
+                    return $term;
+                }
+            }
         }
 
-        foreach ($dictionaries as $term) {
-            $pattern = '/(?:^|\P{L})' . preg_quote($term, '/') . '(?:\P{L}|$)/u';
-            if (preg_match($pattern, $normalized) === 1 || ($checkObfuscated && preg_match($pattern, $stripped) === 1)) {
-                return $term;
+        if ($checkArabic) {
+            foreach (self::ARABIC_OFFENSIVE as $term) {
+                $normTerm = self::normalize($term);
+                // Allow optional Arabic prefixes (و، ف، ب، ك، ل، ال، يا) before Arabic offensive words
+                $arPattern = '/(?:^|\P{L})(?:ال|و|ف|ب|ل|ك|يا)?' . preg_quote($normTerm, '/') . '(?:\P{L}|$)/u';
+                if (preg_match($arPattern, $normalized) === 1 || ($checkObfuscated && preg_match($arPattern, $stripped) === 1)) {
+                    return $term;
+                }
             }
-            // CJK/Korean terms may not have spaces around them
-            if (preg_match('/[\p{Han}\p{Hangul}]/u', $term) && str_contains($normalized, $term)) {
-                return $term;
+        }
+
+        if ($checkMulti) {
+            foreach (self::MULTILINGUAL_OFFENSIVE as $term) {
+                $pattern = '/(?:^|\P{L})' . preg_quote($term, '/') . '(?:\P{L}|$)/u';
+                if (preg_match($pattern, $normalized) === 1 || ($checkObfuscated && preg_match($pattern, $stripped) === 1)) {
+                    return $term;
+                }
+                if (preg_match('/[\p{Han}\p{Hangul}]/u', $term) && str_contains($normalized, $term)) {
+                    return $term;
+                }
             }
         }
 

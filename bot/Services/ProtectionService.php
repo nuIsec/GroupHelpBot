@@ -57,7 +57,7 @@ final class ProtectionService
         $userId = $update->getUserId();
         $messageId = (int) ($msg['message_id'] ?? 0);
 
-        if ($chatId === 0 || $userId === 0 || $messageId === 0) {
+        if ($chatId === 0 || $messageId === 0) {
             return false;
         }
 
@@ -67,12 +67,16 @@ final class ProtectionService
         }
 
         // Exempt admins, anonymous admins, linked channel, and VIPs
-        if ($this->permissions->isWhitelistedOrExempt($chatId, $userId)) {
+        if ($userId > 0 && $this->permissions->isWhitelistedOrExempt($chatId, $userId)) {
+            // Even if from.id is Channel_Bot (136817688), it is NOT in isWhitelistedOrExempt so it reaches checks below
+            return false;
+        }
+        if (isset($msg['sender_chat']['id']) && $this->permissions->isAnonymousAdminOrLinkedChannel($chatId, (int) $msg['sender_chat']['id'])) {
             return false;
         }
 
         // 1. Global Ban / Federation Ban enforcement
-        if ($this->settings->isFeatureEnabled($chatId, 'global_ban_enforce') && $this->moderation->isGloballyBanned($userId)) {
+        if ($userId > 0 && $this->settings->isFeatureEnabled($chatId, 'global_ban_enforce') && $this->moderation->isGloballyBanned($userId)) {
             $this->api->deleteMessage($chatId, $messageId);
             $this->api->banChatMember($chatId, $userId);
             return true;
@@ -84,8 +88,8 @@ final class ProtectionService
             return true;
         }
 
-        // 3. Anti-Flood sliding window
-        if ($this->checkFlood($chatId, $userId, $messageId)) {
+        // 3. Anti-Flood sliding window (skip on edits)
+        if (!$update->isEdited && $userId > 0 && $this->checkFlood($chatId, $userId, $messageId)) {
             return true;
         }
 
@@ -105,16 +109,18 @@ final class ProtectionService
             return true;
         }
 
-        // 6. Links, Invites, Mentions, Hashtags, Zalgo, RTL, Scam, Profanity, Length
-        $textViolation = $this->detectTextViolation($chatId, $text, $entities, $msg);
+        // 6. Links, Invites, Mentions, Hashtags, Zalgo, RTL, Scam, Phishing, Profanity, Length
+        $textViolation = $this->detectTextViolation($chatId, $text, $entities, $msg, $update->isEdited);
         if ($textViolation !== null) {
             $this->enforceViolation($chatId, $userId, $messageId, $textViolation);
             return true;
         }
 
-        // 7. Custom Word/Regex Blacklists
-        if ($text !== '' && $this->checkBlacklist($chatId, $userId, $messageId, $text)) {
-            return true;
+        // 7. Custom Word/Regex Blacklists (also enforced on edits when anti_edit_blacklist_bypass is ON)
+        if ($text !== '' && (!$update->isEdited || $this->settings->isFeatureEnabled($chatId, 'anti_edit_blacklist_bypass'))) {
+            if ($this->checkBlacklist($chatId, $userId, $messageId, $text)) {
+                return true;
+            }
         }
 
         return false;
@@ -306,6 +312,9 @@ final class ProtectionService
         if (isset($msg['external_reply']) && $this->settings->isLocked($chatId, 'external_reply')) {
             return 'lock_external_reply';
         }
+        if (!empty($msg['quote']) && $this->settings->isLocked($chatId, 'quote_spam')) {
+            return 'lock_quote_spam';
+        }
         if (isset($msg['sender_chat']) && $this->settings->isLocked($chatId, 'anon_channel')) {
             return 'lock_anon_channel';
         }
@@ -318,8 +327,33 @@ final class ProtectionService
         if (isset($msg['giveaway']) && $this->settings->isLocked($chatId, 'giveaway')) {
             return 'lock_giveaway';
         }
+        if ((isset($msg['boost_added']) || isset($msg['chat_boost'])) && $this->settings->isLocked($chatId, 'boost_request')) {
+            return 'lock_boost_request';
+        }
         if (isset($msg['story']) && $this->settings->isLocked($chatId, 'story')) {
             return 'lock_story';
+        }
+
+        if ($this->settings->isLocked($chatId, 'webapp')) {
+            if (isset($msg['web_app_data'])) {
+                return 'lock_webapp';
+            }
+            if (!empty($msg['reply_markup']['inline_keyboard']) && is_array($msg['reply_markup']['inline_keyboard'])) {
+                foreach ($msg['reply_markup']['inline_keyboard'] as $row) {
+                    if (!is_array($row)) {
+                        continue;
+                    }
+                    foreach ($row as $btn) {
+                        if (is_array($btn) && isset($btn['web_app'])) {
+                            return 'lock_webapp';
+                        }
+                    }
+                }
+            }
+        }
+
+        if (isset($msg['reply_markup']) && $this->settings->isLocked($chatId, 'reply_markup')) {
+            return 'lock_reply_markup';
         }
 
         $mediaMap = [
@@ -360,6 +394,23 @@ final class ProtectionService
             if (!empty($msg['sticker']['premium_animation']) && $this->settings->isLocked($chatId, 'premium_sticker')) {
                 return 'lock_premium_sticker';
             }
+            $senderId = (int) ($msg['from']['id'] ?? 0);
+            if ($senderId > 0 && $this->settings->isFeatureEnabled($chatId, 'anti_flood_sticker_burst')) {
+                $key = "stkb_{$chatId}_{$senderId}";
+                $raw = $this->settings->getBotState($key, '');
+                $now = time();
+                $cnt = 1;
+                if ($raw !== '' && str_contains($raw, ':')) {
+                    [$tsStr, $cntStr] = explode(':', $raw, 2);
+                    if (($now - (int) $tsStr) <= 8) {
+                        $cnt = ((int) $cntStr) + 1;
+                    }
+                }
+                $this->settings->setBotState($key, "{$now}:{$cnt}");
+                if ($cnt >= 4) {
+                    return 'anti_flood_sticker_burst';
+                }
+            }
         }
 
         if (isset($msg['document'])) {
@@ -372,6 +423,18 @@ final class ProtectionService
             }
             if ($this->settings->isLocked($chatId, 'archives') && preg_match('/\.(zip|rar|7z|tar|gz|iso)$/i', $fileName)) {
                 return 'lock_archives';
+            }
+        }
+
+        // Caption link lock specifically on media captions
+        if (isset($msg['caption']) && $this->settings->isLocked($chatId, 'caption_links')) {
+            $capEntities = is_array($msg['caption_entities'] ?? null) ? $msg['caption_entities'] : [];
+            $capUrls = InputValidator::extractUrls((string) $msg['caption'], $capEntities);
+            foreach ($capUrls as $url) {
+                $domain = InputValidator::extractDomain($url);
+                if ($domain === '' || !$this->isAllowlisted($chatId, 'domain', $domain)) {
+                    return 'lock_caption_links';
+                }
             }
         }
 
@@ -392,7 +455,7 @@ final class ProtectionService
      * @param list<array<string, mixed>> $entities
      * @param array<string, mixed> $msg
      */
-    private function detectTextViolation(int $chatId, string $text, array $entities, array $msg): ?string
+    private function detectTextViolation(int $chatId, string $text, array $entities, array $msg, bool $isEdited = false): ?string
     {
         if ($text === '') {
             return null;
@@ -405,50 +468,63 @@ final class ProtectionService
         }
 
         $openShield = $this->settings->isFeatureEnabled($chatId, 'open_chat_shield_mode');
+        $checkLinksOnThisMsg = !$isEdited || $this->settings->isFeatureEnabled($chatId, 'anti_edit_link_bypass');
 
-        // Dedicated Telegram Channel Link Blocker (t.me/channel, t.me/s/channel, t.me/+, tg://)
-        if ($this->settings->isLocked($chatId, 'tg_channel_links') || $openShield) {
-            $tgLink = ProfanityLibrary::containsTelegramChannelLink($text, $entities);
-            if ($tgLink !== null) {
-                $domain = InputValidator::extractDomain($tgLink);
-                if ($domain === '' || !$this->isAllowlisted($chatId, 'domain', $domain)) {
-                    return 'anti_tg_channel_link';
+        if ($checkLinksOnThisMsg) {
+            // Dedicated Telegram Channel Link Blocker (t.me/channel, t.me/s/channel, t.me/+, tg://)
+            if ($this->settings->isLocked($chatId, 'tg_channel_links') || $openShield) {
+                $tgLink = ProfanityLibrary::containsTelegramChannelLink($text, $entities);
+                if ($tgLink !== null) {
+                    $domain = InputValidator::extractDomain($tgLink);
+                    if ($domain === '' || !$this->isAllowlisted($chatId, 'domain', $domain)) {
+                        return 'anti_tg_channel_link';
+                    }
                 }
             }
-        }
 
-        // URL / Link checks
-        $urls = InputValidator::extractUrls($text, $entities);
-        if ($urls !== []) {
-            foreach ($urls as $url) {
-                $domain = InputValidator::extractDomain($url);
-                if ($domain !== '' && $this->isAllowlisted($chatId, 'domain', $domain)) {
-                    continue;
-                }
-                if ($this->settings->isLocked($chatId, 'links') || $openShield) {
-                    return 'anti_link';
-                }
-                if ($this->settings->isLocked($chatId, 'invites') && preg_match('/(t\.me\/(\+|joinchat)|chat\.whatsapp\.com|discord\.gg)/i', $url)) {
-                    return 'anti_invite_link';
-                }
-                if ($this->settings->isLocked($chatId, 'tg_links') && preg_match('/(t\.me|telegram\.me|telegram\.dog|tg:\/\/)/i', $url)) {
-                    return 'anti_telegram_link';
-                }
-                if ($this->settings->isLocked($chatId, 'shorteners') && in_array($domain, self::SHORTENER_DOMAINS, true)) {
-                    return 'anti_shortener';
-                }
-                if ($this->settings->isLocked($chatId, 'ip_links') && preg_match('/^\d{1,3}(\.\d{1,3}){3}$/', $domain)) {
-                    return 'anti_ip_link';
-                }
-                if ($this->settings->isLocked($chatId, 'punycode') && str_contains($domain, 'xn--')) {
-                    return 'anti_punycode';
+            // URL / Link checks
+            $urls = InputValidator::extractUrls($text, $entities);
+            if ($urls !== []) {
+                foreach ($urls as $url) {
+                    $domain = InputValidator::extractDomain($url);
+                    if ($domain !== '' && $this->isAllowlisted($chatId, 'domain', $domain)) {
+                        continue;
+                    }
+                    if ($this->settings->isLocked($chatId, 'links') || $openShield) {
+                        return 'anti_link';
+                    }
+                    if ($this->settings->isLocked($chatId, 'invites') && preg_match('/(t\.me\/(\+|joinchat)|chat\.whatsapp\.com|discord\.gg)/i', $url)) {
+                        return 'anti_invite_link';
+                    }
+                    if ($this->settings->isLocked($chatId, 'boost_request') && preg_match('/t\.me\/(?:boost|\?boost)/i', $url)) {
+                        return 'lock_boost_request';
+                    }
+                    if ($this->settings->isLocked($chatId, 'tg_links') && preg_match('/(t\.me|telegram\.me|telegram\.dog|tg:\/\/)/i', $url)) {
+                        return 'anti_telegram_link';
+                    }
+                    if ($this->settings->isLocked($chatId, 'shorteners') && in_array($domain, self::SHORTENER_DOMAINS, true)) {
+                        return 'anti_shortener';
+                    }
+                    if ($this->settings->isLocked($chatId, 'ip_links') && preg_match('/^\d{1,3}(\.\d{1,3}){3}$/', $domain)) {
+                        return 'anti_ip_link';
+                    }
+                    if ($this->settings->isLocked($chatId, 'punycode') && str_contains($domain, 'xn--')) {
+                        return 'anti_punycode';
+                    }
+                    if (
+                        $this->settings->isLocked($chatId, 'phishing')
+                        && preg_match('/(telegr[a4]m|t[e3]legram|wa11et|metamask|binance|airdrop|verify-login|claim-prize)/i', $domain . ' ' . $url)
+                        && !in_array($domain, ['telegram.org', 't.me', 'telegram.me'], true)
+                    ) {
+                        return 'anti_phishing_domain';
+                    }
                 }
             }
-        }
 
-        // Obfuscated URL e.g. site [dot] com
-        if ($this->settings->isLocked($chatId, 'obfuscated_urls') && preg_match('/[a-z0-9-]+\s*(\[\s*dot\s*\]|\(\s*dot\s*\)|\(\.\))\s*[a-z]{2,10}/i', $text)) {
-            return 'anti_obfuscated_url';
+            // Obfuscated URL e.g. site [dot] com
+            if ($this->settings->isLocked($chatId, 'obfuscated_urls') && preg_match('/[a-z0-9-]+\s*(\[\s*dot\s*\]|\(\s*dot\s*\)|\(\.\))\s*[a-z]{2,10}/i', $text)) {
+                return 'anti_obfuscated_url';
+            }
         }
 
         // Inline reply_markup web_app or button url spam
@@ -476,8 +552,22 @@ final class ProtectionService
             if ($type === 'custom_emoji' && $this->settings->isLocked($chatId, 'custom_emoji')) {
                 return 'lock_custom_emoji';
             }
-            if ($type === 'text_link' && $this->settings->isLocked($chatId, 'md_links')) {
+            if ($type === 'text_link' && $this->settings->isLocked($chatId, 'md_links') && $checkLinksOnThisMsg) {
                 return 'anti_markdown_link';
+            }
+        }
+
+        // Channel handle mentions (@channel) not belonging to a known local user or allowlist
+        if ($this->settings->isLocked($chatId, 'channel_mentions') && preg_match_all('/@([a-zA-Z0-9_]{4,32})\b/', $text, $hm)) {
+            foreach ($hm[1] as $handle) {
+                $clean = strtolower($handle);
+                if ($this->isAllowlisted($chatId, 'channel', $clean)) {
+                    continue;
+                }
+                $knownUser = Connection::fetchOne('SELECT user_id FROM users WHERE LOWER(username) = ?', [$clean]);
+                if ($knownUser === null) {
+                    return 'anti_channel_mention';
+                }
             }
         }
 
@@ -486,12 +576,21 @@ final class ProtectionService
             return 'anti_bot_mention';
         }
 
-        // Zalgo combining marks & RTL overrides
+        // Zalgo combining marks, invisible chars, & RTL overrides
         if ($this->settings->isLocked($chatId, 'zalgo') && preg_match('/\p{Mn}{4,}/u', $text)) {
             return 'anti_zalgo_text';
         }
         if ($this->settings->isLocked($chatId, 'rtl_override') && preg_match('/[\x{202A}-\x{202E}\x{2066}-\x{2069}]/u', $text)) {
             return 'anti_rtl_override';
+        }
+        if ($this->settings->isFeatureEnabled($chatId, 'anti_invisible_char_spam') && preg_match('/[\x{200B}-\x{200D}\x{FEFF}\x{2060}\x{180E}\x{034F}]{2,}/u', $text)) {
+            return 'anti_invisible_char_spam';
+        }
+        if ($this->settings->isFeatureEnabled($chatId, 'anti_emoji_flood')) {
+            $emojiCount = preg_match_all('/[\x{1F300}-\x{1FAFF}\x{2600}-\x{27BF}]/u', $text);
+            if ($emojiCount !== false && $emojiCount > 15) {
+                return 'anti_emoji_flood';
+            }
         }
         if ($this->settings->isFeatureEnabled($chatId, 'anti_newline_bomb') && substr_count($text, "\n") > 35) {
             return 'anti_newline_bomb';
@@ -501,7 +600,7 @@ final class ProtectionService
         }
 
         // Crypto / Phishing scam phrases
-        if ($this->settings->isLocked($chatId, 'crypto_scam')) {
+        if ($this->settings->isLocked($chatId, 'crypto_scam') || $this->settings->isLocked($chatId, 'phishing')) {
             $lower = mb_strtolower($text, 'UTF-8');
             foreach (self::SCAM_KEYWORDS as $kw) {
                 if (str_contains($lower, $kw)) {
@@ -530,7 +629,25 @@ final class ProtectionService
             }
         }
 
-        // Script modes
+        // Script & spam modes
+        if ($this->settings->isFeatureEnabled($chatId, 'anti_arabic_spam_mode')) {
+            $arCnt = preg_match_all('/\p{Arabic}/u', $text);
+            if ($arCnt !== false && $arCnt >= 5) {
+                return 'anti_arabic_spam_mode';
+            }
+        }
+        if ($this->settings->isFeatureEnabled($chatId, 'anti_cyrillic_spam_mode')) {
+            $cyCnt = preg_match_all('/\p{Cyrillic}/u', $text);
+            if ($cyCnt !== false && $cyCnt >= 5) {
+                return 'anti_cyrillic_spam_mode';
+            }
+        }
+        if ($this->settings->isFeatureEnabled($chatId, 'anti_cjk_spam_mode')) {
+            $cjkCnt = preg_match_all('/[\p{Han}\p{Hangul}\p{Hiragana}\p{Katakana}]/u', $text);
+            if ($cjkCnt !== false && $cjkCnt >= 5) {
+                return 'anti_cjk_spam_mode';
+            }
+        }
         if ($this->settings->isFeatureEnabled($chatId, 'anti_arabic_only_mode') && !preg_match('/\p{Arabic}/u', $text)) {
             return 'arabic_only_mode';
         }

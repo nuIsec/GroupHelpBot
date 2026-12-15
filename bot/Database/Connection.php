@@ -89,6 +89,11 @@ final class Connection
         return $stmt->rowCount();
     }
 
+    public static function lastInsertId(): string
+    {
+        return self::get()->lastInsertId();
+    }
+
     /**
      * @param array<int|string, mixed> $params
      */

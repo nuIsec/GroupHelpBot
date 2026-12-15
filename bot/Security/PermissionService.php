@@ -53,8 +53,16 @@ final class PermissionService
         return $chat !== null && (int) ($chat['linked_channel_id'] ?? 0) === $senderId;
     }
 
+    public function clearCache(): void
+    {
+        $this->adminCache = [];
+    }
+
     public function isChatAdmin(int $chatId, int $userId): bool
     {
+        if ($userId <= 0) {
+            return false;
+        }
         if ($this->isSudo($userId) || $this->isAnonymousAdminOrLinkedChannel($chatId, $userId)) {
             return true;
         }
@@ -65,17 +73,26 @@ final class PermissionService
         }
 
         $res = $this->api->getChatMember($chatId, $userId);
-        $status = $res['result']['status'] ?? '';
-        $isAdmin = in_array($status, ['creator', 'administrator'], true);
+        $apiOk = !empty($res['ok']);
+        $status = (string) ($res['result']['status'] ?? '');
+        $isAdmin = $apiOk && in_array($status, ['creator', 'administrator'], true);
 
         if (!$isAdmin) {
-            // Check local moderator promotion
+            // Check local moderator / assigned admin promotion in DB
             $row = Connection::fetchOne(
                 'SELECT role FROM chat_members WHERE chat_id = ? AND user_id = ?',
                 [$chatId, $userId]
             );
             if ($row !== null && in_array($row['role'], ['creator', 'admin', 'moderator'], true)) {
                 $isAdmin = true;
+            } else {
+                $reg = Connection::fetchOne(
+                    'SELECT is_active FROM admin_registrations WHERE chat_id = ? AND user_id = ? AND is_active = 1',
+                    [$chatId, $userId]
+                );
+                if ($reg !== null) {
+                    $isAdmin = true;
+                }
             }
         } else {
             // Sync role in DB
@@ -87,7 +104,9 @@ final class PermissionService
             );
         }
 
-        $this->adminCache[$cacheKey] = $isAdmin;
+        if ($apiOk || $isAdmin) {
+            $this->adminCache[$cacheKey] = $isAdmin;
+        }
         return $isAdmin;
     }
 

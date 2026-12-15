@@ -69,4 +69,21 @@ final class Migrator
 
         return $count;
     }
+
+    /**
+     * Ensures newly introduced tables exist if code was deployed before re-running migrate.php.
+     */
+    public static function ensureSchema(string $schemaPath): void
+    {
+        $required = ['chat_settings', 'admin_snapshots', 'auto_interactions', 'pending_group_notices'];
+        $pdo = Connection::get();
+        foreach ($required as $table) {
+            $stmt = $pdo->query("SHOW TABLES LIKE '{$table}'");
+            $found = $stmt !== false ? $stmt->fetchColumn() : false;
+            if ($found === false) {
+                self::migrate($schemaPath);
+                return;
+            }
+        }
+    }
 }

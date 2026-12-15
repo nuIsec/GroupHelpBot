@@ -9,6 +9,7 @@ use AegisGuard\Bot\Database\Connection;
 use AegisGuard\Bot\I18n\Translator;
 use AegisGuard\Bot\Security\InputValidator;
 use AegisGuard\Bot\Security\PermissionService;
+use AegisGuard\Bot\Security\ProfanityLibrary;
 use AegisGuard\Bot\Telegram\ApiClient;
 use AegisGuard\Bot\Telegram\Update;
 
@@ -63,41 +64,53 @@ final class ChannelGuardService
         }
 
         $postText = trim((string) ($post['text'] ?? $post['caption'] ?? ''));
-        if (!$update->isEdited && $postText !== '' && str_starts_with($postText, '/')) {
+        $senderId = (int) ($post['from']['id'] ?? 0);
+
+        if ($postText !== '' && str_starts_with($postText, '/')) {
             $firstWord = strtolower((string) (preg_split('/\s+/', $postText, 2)[0] ?? ''));
-            $cmdName = substr(explode('@', $firstWord, 2)[0], 1);
-            $botOnly = ['start', 'admin', 'mypanel', 'panel', 'settings', 'menu', 'dashboard', 'setbotname', 'setbotlang', 'setboticon'];
-            if (in_array($cmdName, $botOnly, true)) {
-                $this->api->deleteMessage($channelId, $messageId);
-                $lang = $this->settings->getChatLanguage($channelId);
-                $botUsername = ltrim(Env::get('BOT_USERNAME', 'AegisGuardBot'), '@');
-                $noticeRes = $this->api->sendMessage(
-                    $channelId,
-                    $this->i18n->get($lang, 'err_cmd_bot_only'),
-                    [[['text' => '🤖 ' . $this->i18n->get($lang, 'btn_contact_bot'), 'url' => "https://t.me/{$botUsername}?start=grp_{$channelId}"]]]
-                );
-                $noticeMsgId = (int) ($noticeRes['result']['message_id'] ?? 0);
-                $senderId = (int) ($post['from']['id'] ?? 0);
-                if ($noticeMsgId > 0 && $senderId > 0) {
-                    Connection::execute(
-                        'INSERT INTO pending_group_notices (user_id, chat_id, notice_message_id) VALUES (?, ?, ?)',
-                        [$senderId, $channelId, $noticeMsgId]
+            $cmdToken = explode('@', $firstWord, 2)[0];
+            $cmdName = substr($cmdToken, 1);
+            if ($cmdName !== '' && preg_match('/^[a-z0-9_]+$/', $cmdName) === 1) {
+                $botOnly = ['start', 'admin', 'mypanel', 'panel', 'settings', 'menu', 'dashboard', 'setbotname', 'setbotlang', 'setboticon'];
+                if (!$update->isEdited && in_array($cmdName, $botOnly, true)) {
+                    $this->api->deleteMessage($channelId, $messageId);
+                    $lang = $this->settings->getChatLanguage($channelId);
+                    $botUsername = ltrim(Env::get('BOT_USERNAME', 'AegisGuardBot'), '@');
+                    $noticeRes = $this->api->sendMessage(
+                        $channelId,
+                        $this->i18n->get($lang, 'err_cmd_bot_only'),
+                        [[['text' => '🤖 ' . $this->i18n->get($lang, 'btn_contact_bot'), 'url' => "https://t.me/{$botUsername}?start=grp_{$channelId}"]]]
                     );
+                    $noticeMsgId = (int) ($noticeRes['result']['message_id'] ?? 0);
+                    if ($noticeMsgId > 0 && $senderId > 0) {
+                        Connection::execute(
+                            'INSERT INTO pending_group_notices (user_id, chat_id, notice_message_id) VALUES (?, ?, ?)',
+                            [$senderId, $channelId, $noticeMsgId]
+                        );
+                    }
+                    return;
                 }
-                return;
+
+                // Delete ANY command sent in channel by a member who is not an admin/moderator
+                if ($senderId === 0 || !$this->permissions->isChatAdmin($channelId, $senderId)) {
+                    $this->api->deleteMessage($channelId, $messageId);
+                    return;
+                }
             }
         }
 
         $guard = $this->getOrCreateGuard($channelId);
 
         // 1. Anti-external forward in protected channel
-        if (!$update->isEdited && !empty($guard['anti_external_forward']) && (isset($post['forward_origin']) || isset($post['forward_from_chat']))) {
+        $antiForward = !empty($guard['anti_external_forward']) || $this->settings->isFeatureEnabled($channelId, 'channel_anti_external_forward');
+        if (!$update->isEdited && $antiForward && (isset($post['forward_origin']) || isset($post['forward_from_chat']))) {
             $this->api->deleteMessage($channelId, $messageId);
             return;
         }
 
         // 2. Anti-duplicate / anti-stolen media hash check
-        if (!$update->isEdited && !empty($guard['anti_duplicate_media'])) {
+        $antiDup = !empty($guard['anti_duplicate_media']) || $this->settings->isFeatureEnabled($channelId, 'channel_anti_duplicate_media');
+        if (!$update->isEdited && $antiDup) {
             $uniqueId = $this->extractMediaUniqueId($post);
             if ($uniqueId !== null) {
                 $existing = Connection::fetchOne(
@@ -115,7 +128,44 @@ final class ChannelGuardService
             }
         }
 
-        // 3. Auto-footer / watermark injection on text or caption
+        // 3. Channel Content Protection (profanity / links / scam / custom blocklist) for non-admin or open-shield channels
+        if ($postText !== '' && ($senderId === 0 || !$this->permissions->isChatAdmin($channelId, $senderId))) {
+            $entities = is_array($post['entities'] ?? null) ? $post['entities'] : (is_array($post['caption_entities'] ?? null) ? $post['caption_entities'] : []);
+            $openShield = $this->settings->isFeatureEnabled($channelId, 'open_chat_shield_mode');
+
+            if ($this->settings->isFeatureEnabled($channelId, 'channel_post_link_strip') || $openShield) {
+                if (ProfanityLibrary::containsTelegramChannelLink($postText, $entities) !== null || InputValidator::extractUrls($postText, $entities) !== []) {
+                    $this->api->deleteMessage($channelId, $messageId);
+                    return;
+                }
+            }
+
+            $checkEn = $this->settings->isFeatureEnabled($channelId, 'profanity_filter_en') || $openShield;
+            $checkAr = $this->settings->isFeatureEnabled($channelId, 'profanity_filter_ar') || $openShield;
+            $checkMulti = $this->settings->isFeatureEnabled($channelId, 'profanity_filter_multi') || $openShield;
+            $checkLeet = $this->settings->isFeatureEnabled($channelId, 'profanity_leetspeak_guard') || $openShield;
+            if (($checkEn || $checkAr || $checkMulti) && ProfanityLibrary::containsOffensiveLanguage($postText, $checkEn, $checkAr, $checkMulti, $checkLeet) !== null) {
+                $this->api->deleteMessage($channelId, $messageId);
+                return;
+            }
+
+            if ($this->settings->isFeatureEnabled($channelId, 'blocklist_words_enabled')) {
+                $rows = Connection::fetchAll('SELECT pattern, is_regex FROM blacklists WHERE chat_id = ?', [$channelId]);
+                $lowerPost = mb_strtolower($postText, 'UTF-8');
+                foreach ($rows as $row) {
+                    $pat = (string) $row['pattern'];
+                    $matched = !empty($row['is_regex'])
+                        ? ($this->settings->isFeatureEnabled($channelId, 'blocklist_regex_enabled') && InputValidator::matchSafeRegex($pat, $postText))
+                        : str_contains($lowerPost, mb_strtolower($pat, 'UTF-8'));
+                    if ($matched) {
+                        $this->api->deleteMessage($channelId, $messageId);
+                        return;
+                    }
+                }
+            }
+        }
+
+        // 4. Auto-footer / watermark injection on text or caption
         if (!$update->isEdited && !empty($guard['auto_footer_enabled']) && !empty($guard['footer_text'])) {
             $footer = (string) $guard['footer_text'];
             if (isset($post['text']) && !str_contains((string) $post['text'], $footer)) {
@@ -127,7 +177,7 @@ final class ChannelGuardService
             }
         }
 
-        // 4. Custom channel auto-interactions (admin/channel post rules)
+        // 5. Custom channel auto-interactions (admin/channel post rules)
         if (!$update->isEdited && empty($post['from']['is_bot']) && $postText !== '' && $this->autoInteraction !== null) {
             $this->autoInteraction->processChannelPost($channelId, $messageId, $postText);
         }
@@ -525,6 +575,11 @@ final class ChannelGuardService
         $guard = $this->getOrCreateGuard($channelId);
         $next = empty($guard[$column]) ? 1 : 0;
         Connection::execute("UPDATE channel_guards SET `{$column}` = ? WHERE channel_id = ?", [$next, $channelId]);
+
+        $colToFeature = array_flip(ChatSettingsService::channelGuardFeatureToColumnMap());
+        if (isset($colToFeature[$column])) {
+            $this->settings->setFeature($channelId, $colToFeature[$column], $next === 1, 0, false);
+        }
         return $next === 1;
     }
 

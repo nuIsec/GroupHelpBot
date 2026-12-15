@@ -26,7 +26,7 @@ final class ModerationService
     ) {
     }
 
-    public function banUser(int $chatId, int $targetId, int $actorId, string $reason = '', int $durationSec = 0, bool $silent = false): array
+    public function banUser(int $chatId, int $targetId, int $actorId, string $reason = '', int $durationSec = 0, bool $silent = false, ?int $replyToMessageId = null): array
     {
         if ($this->settings->isFeatureEnabled($chatId, 'protect_admins_from_mod') && $this->permissions->isChatAdmin($chatId, $targetId)) {
             return ['ok' => false, 'error' => 'cannot_mod_admin'];
@@ -61,13 +61,14 @@ final class ModerationService
                 'duration' => InputValidator::formatDuration($durationSec),
                 'reason' => $reason !== '' ? InputValidator::escapeHtml($reason) : '-',
             ]);
-            $this->api->sendMessage($chatId, $msg);
+            $extra = $replyToMessageId !== null ? ['reply_to_message_id' => $replyToMessageId] : [];
+            $this->api->sendMessage($chatId, $msg, null, $extra);
         }
 
         return ['ok' => true];
     }
 
-    public function unbanUser(int $chatId, int $targetId, int $actorId, bool $silent = false): array
+    public function unbanUser(int $chatId, int $targetId, int $actorId, bool $silent = false, ?int $replyToMessageId = null): array
     {
         $res = $this->api->unbanChatMember($chatId, $targetId, true);
         if (empty($res['ok'])) {
@@ -86,15 +87,16 @@ final class ModerationService
 
         if (!$silent) {
             $lang = $this->settings->getChatLanguage($chatId);
+            $extra = $replyToMessageId !== null ? ['reply_to_message_id' => $replyToMessageId] : [];
             $this->api->sendMessage($chatId, $this->i18n->get($lang, 'mod_unban_ok', [
                 'user' => InputValidator::userMention($targetId, (string) $targetId),
-            ]));
+            ]), null, $extra);
         }
 
         return ['ok' => true];
     }
 
-    public function kickUser(int $chatId, int $targetId, int $actorId, string $reason = '', bool $softban = false): array
+    public function kickUser(int $chatId, int $targetId, int $actorId, string $reason = '', bool $softban = false, ?int $replyToMessageId = null): array
     {
         if ($this->settings->isFeatureEnabled($chatId, 'protect_admins_from_mod') && $this->permissions->isChatAdmin($chatId, $targetId)) {
             return ['ok' => false, 'error' => 'cannot_mod_admin'];
@@ -115,15 +117,16 @@ final class ModerationService
         $this->sendLogAlert($chatId, $actionType, $targetId, $actorId, $reason);
 
         $lang = $this->settings->getChatLanguage($chatId);
+        $extra = $replyToMessageId !== null ? ['reply_to_message_id' => $replyToMessageId] : [];
         $this->api->sendMessage($chatId, $this->i18n->get($lang, 'mod_kick_ok', [
             'user' => InputValidator::userMention($targetId, (string) $targetId),
             'reason' => $reason !== '' ? InputValidator::escapeHtml($reason) : '-',
-        ]));
+        ]), null, $extra);
 
         return ['ok' => true];
     }
 
-    public function muteUser(int $chatId, int $targetId, int $actorId, string $reason = '', int $durationSec = 0, bool $silent = false): array
+    public function muteUser(int $chatId, int $targetId, int $actorId, string $reason = '', int $durationSec = 0, bool $silent = false, ?int $replyToMessageId = null): array
     {
         if ($this->settings->isFeatureEnabled($chatId, 'protect_admins_from_mod') && $this->permissions->isChatAdmin($chatId, $targetId)) {
             return ['ok' => false, 'error' => 'cannot_mod_admin'];
@@ -160,13 +163,14 @@ final class ModerationService
                 'duration' => InputValidator::formatDuration($durationSec),
                 'reason' => $reason !== '' ? InputValidator::escapeHtml($reason) : '-',
             ]);
-            $this->api->sendMessage($chatId, $msg, $keyboard);
+            $extra = $replyToMessageId !== null ? ['reply_to_message_id' => $replyToMessageId] : [];
+            $this->api->sendMessage($chatId, $msg, $keyboard, $extra);
         }
 
         return ['ok' => true];
     }
 
-    public function unmuteUser(int $chatId, int $targetId, int $actorId, bool $silent = false): array
+    public function unmuteUser(int $chatId, int $targetId, int $actorId, bool $silent = false, ?int $replyToMessageId = null): array
     {
         $res = $this->api->unmuteUser($chatId, $targetId);
         if (empty($res['ok'])) {
@@ -185,15 +189,16 @@ final class ModerationService
 
         if (!$silent) {
             $lang = $this->settings->getChatLanguage($chatId);
+            $extra = $replyToMessageId !== null ? ['reply_to_message_id' => $replyToMessageId] : [];
             $this->api->sendMessage($chatId, $this->i18n->get($lang, 'mod_unmute_ok', [
                 'user' => InputValidator::userMention($targetId, (string) $targetId),
-            ]));
+            ]), null, $extra);
         }
 
         return ['ok' => true];
     }
 
-    public function warnUser(int $chatId, int $targetId, int $actorId, string $reason = '', bool $silent = false): array
+    public function warnUser(int $chatId, int $targetId, int $actorId, string $reason = '', bool $silent = false, ?int $replyToMessageId = null): array
     {
         if ($this->settings->isFeatureEnabled($chatId, 'protect_admins_from_mod') && $this->permissions->isChatAdmin($chatId, $targetId)) {
             return ['ok' => false, 'error' => 'cannot_mod_admin'];
@@ -225,12 +230,12 @@ final class ModerationService
             }
 
             match ($warnMode) {
-                'ban' => $this->banUser($chatId, $targetId, $actorId, "Warn limit ({$count}/{$warnLimit}) reached", 0, $silent),
-                'tban' => $this->banUser($chatId, $targetId, $actorId, "Warn limit ({$count}/{$warnLimit}) reached", $warnDuration, $silent),
-                'kick' => $this->kickUser($chatId, $targetId, $actorId, "Warn limit ({$count}/{$warnLimit}) reached", false),
-                'softban' => $this->kickUser($chatId, $targetId, $actorId, "Warn limit ({$count}/{$warnLimit}) reached", true),
-                'tmute' => $this->muteUser($chatId, $targetId, $actorId, "Warn limit ({$count}/{$warnLimit}) reached", $warnDuration, $silent),
-                default => $this->muteUser($chatId, $targetId, $actorId, "Warn limit ({$count}/{$warnLimit}) reached", 0, $silent),
+                'ban' => $this->banUser($chatId, $targetId, $actorId, "Warn limit ({$count}/{$warnLimit}) reached", 0, $silent, $replyToMessageId),
+                'tban' => $this->banUser($chatId, $targetId, $actorId, "Warn limit ({$count}/{$warnLimit}) reached", $warnDuration, $silent, $replyToMessageId),
+                'kick' => $this->kickUser($chatId, $targetId, $actorId, "Warn limit ({$count}/{$warnLimit}) reached", false, $replyToMessageId),
+                'softban' => $this->kickUser($chatId, $targetId, $actorId, "Warn limit ({$count}/{$warnLimit}) reached", true, $replyToMessageId),
+                'tmute' => $this->muteUser($chatId, $targetId, $actorId, "Warn limit ({$count}/{$warnLimit}) reached", $warnDuration, $silent, $replyToMessageId),
+                default => $this->muteUser($chatId, $targetId, $actorId, "Warn limit ({$count}/{$warnLimit}) reached", 0, $silent, $replyToMessageId),
             };
 
             return ['ok' => true, 'count' => $count, 'limit' => $warnLimit, 'punished' => $warnMode];
@@ -247,7 +252,8 @@ final class ModerationService
                 'limit' => $warnLimit,
                 'reason' => $reason !== '' ? InputValidator::escapeHtml($reason) : '-',
             ]);
-            $this->api->sendMessage($chatId, $msg, $keyboard);
+            $extra = $replyToMessageId !== null ? ['reply_to_message_id' => $replyToMessageId] : [];
+            $this->api->sendMessage($chatId, $msg, $keyboard, $extra);
         }
 
         return ['ok' => true, 'count' => $count, 'limit' => $warnLimit, 'punished' => null];

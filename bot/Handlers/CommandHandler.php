@@ -74,6 +74,10 @@ final class CommandHandler
             $cmdToken = $cmdOnly;
         }
 
+        if ($cmdToken === '' || preg_match('/^[a-z0-9_]+$/i', $cmdToken) !== 1) {
+            return false;
+        }
+
         $cmd = strtolower($cmdToken);
         $chatId = $update->getChatId();
         $userId = $update->getUserId();
@@ -94,20 +98,25 @@ final class CommandHandler
             'setbotlang',
             'setboticon',
         ];
-        if (!$isPrivate && in_array($cmd, $botOnlyCommands, true)) {
+
+        $isGroupAdminOrMod = $isPrivate || ($userId > 0 && $this->permissions->isChatAdmin($chatId, $userId));
+
+        if (!$isPrivate && (in_array($cmd, $botOnlyCommands, true) || !$isGroupAdminOrMod)) {
             $this->api->deleteMessage($chatId, $messageId);
-            $botUsername = ltrim(Env::get('BOT_USERNAME', 'AegisGuardBot'), '@');
-            $noticeRes = $this->api->sendMessage(
-                $chatId,
-                $this->i18n->get($lang, 'err_cmd_bot_only'),
-                [[['text' => '🤖 ' . $this->i18n->get($lang, 'btn_contact_bot'), 'url' => "https://t.me/{$botUsername}?start=grp_{$chatId}"]]]
-            );
-            $noticeMsgId = (int) ($noticeRes['result']['message_id'] ?? 0);
-            if ($noticeMsgId > 0 && $userId > 0) {
-                Connection::execute(
-                    'INSERT INTO pending_group_notices (user_id, chat_id, notice_message_id) VALUES (?, ?, ?)',
-                    [$userId, $chatId, $noticeMsgId]
+            if (in_array($cmd, $botOnlyCommands, true)) {
+                $botUsername = ltrim(Env::get('BOT_USERNAME', 'AegisGuardBot'), '@');
+                $noticeRes = $this->api->sendMessage(
+                    $chatId,
+                    $this->i18n->get($lang, 'err_cmd_bot_only'),
+                    [[['text' => '🤖 ' . $this->i18n->get($lang, 'btn_contact_bot'), 'url' => "https://t.me/{$botUsername}?start=grp_{$chatId}"]]]
                 );
+                $noticeMsgId = (int) ($noticeRes['result']['message_id'] ?? 0);
+                if ($noticeMsgId > 0 && $userId > 0) {
+                    Connection::execute(
+                        'INSERT INTO pending_group_notices (user_id, chat_id, notice_message_id) VALUES (?, ?, ?)',
+                        [$userId, $chatId, $noticeMsgId]
+                    );
+                }
             }
             return true;
         }

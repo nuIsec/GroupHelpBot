@@ -328,4 +328,10 @@ return [
     'ai_rule_toggled' => '🔄 Aturan interaksi otomatis diperbarui.',
     'ai_bad_format' => '❌ Format tidak valid. Gunakan: <code>pemicu | teks balasan</code>',
     'ai_empty' => 'ℹ️ Belum ada aturan interaksi otomatis khusus.',
+    'err_cannot_mod_admin' => '⛔ Tidak dapat memoderasi seorang admin.',
+    'err_bot_missing_perm' => '⚠️ Tindakan gagal. Pastikan bot memiliki izin admin untuk moderasi.',
+    'mod_unwarn_ok' => '✅ Peringatan terakhir dihapus untuk {user}. Tersisa: <b>{left}</b>',
+    'mod_msg_deleted' => '🗑️ Pesan dihapus.',
+    'mod_msg_pinned' => '📌 Pesan disematkan.',
+    'mod_msg_unpinned' => '📍 Sematan pesan dilepas.',
 ];

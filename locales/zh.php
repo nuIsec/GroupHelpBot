@@ -328,4 +328,10 @@ return [
     'ai_rule_toggled' => '🔄 自动互动规则状态已更新。',
     'ai_bad_format' => '❌ 格式无效。请使用：<code>触发词 | 回复文本</code>',
     'ai_empty' => 'ℹ️ 尚未配置自定义自动互动规则。',
+    'err_cannot_mod_admin' => '⛔ 无法对管理员执行此处罚操作。',
+    'err_bot_missing_perm' => '⚠️ 操作失败，请确认机器人拥有管理员处罚权限。',
+    'mod_unwarn_ok' => '✅ 已移除 {user} 的最近一次警告。剩余警告：<b>{left}</b>',
+    'mod_msg_deleted' => '🗑️ 消息已删除。',
+    'mod_msg_pinned' => '📌 消息已置顶。',
+    'mod_msg_unpinned' => '📍 消息已取消置顶。',
 ];

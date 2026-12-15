@@ -328,4 +328,10 @@ return [
     'ai_rule_toggled' => '🔄 Auto-interaction rule updated.',
     'ai_bad_format' => '❌ Invalid format. Use: <code>trigger | reply text</code>',
     'ai_empty' => 'ℹ️ No custom auto-interaction rules configured yet.',
+    'err_cannot_mod_admin' => '⛔ Cannot moderate an administrator.',
+    'err_bot_missing_perm' => '⚠️ Action failed. Please verify the bot has administrator moderation permissions.',
+    'mod_unwarn_ok' => '✅ Last warning removed for {user}. Remaining: <b>{left}</b>',
+    'mod_msg_deleted' => '🗑️ Message deleted.',
+    'mod_msg_pinned' => '📌 Message pinned.',
+    'mod_msg_unpinned' => '📍 Message unpinned.',
 ];

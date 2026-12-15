@@ -7,6 +7,7 @@ namespace AegisGuard\Bot\Handlers;
 use AegisGuard\Bot\Database\Connection;
 use AegisGuard\Bot\I18n\Translator;
 use AegisGuard\Bot\Security\InputValidator;
+use AegisGuard\Bot\Security\IntentModerationLibrary;
 use AegisGuard\Bot\Security\PermissionService;
 use AegisGuard\Bot\Services\AdminRestrictionService;
 use AegisGuard\Bot\Services\AutoInteractionService;
@@ -151,6 +152,14 @@ final class MessageHandler
                 return;
             }
 
+            if ($update->isEdited) {
+                $editedText = trim($update->getText());
+                if ($editedText !== '' && str_starts_with($editedText, '/') && ($userId <= 0 || !$this->permissions->isChatAdmin($chatId, $userId))) {
+                    $this->api->deleteMessage($chatId, $messageId);
+                    return;
+                }
+            }
+
             $text = $update->getText();
             if ($text !== '' && preg_match('/(?:^|\s)@admins?\b/i', $text) && $this->settings->isFeatureEnabled($chatId, 'at_admin_mention_alert')) {
                 $this->notifyAdmins($chatId, $userId, $messageId, $text);
@@ -158,6 +167,10 @@ final class MessageHandler
         }
 
         if (!$update->isEdited && $this->commands->handle($update)) {
+            return;
+        }
+
+        if (!$update->isEdited && $update->isGroup() && $this->handleNaturalModeration($update)) {
             return;
         }
 
@@ -389,6 +402,146 @@ final class MessageHandler
                 $this->welcome->sendWelcome($chatId, $member, $chat);
             }
         }
+    }
+
+    /**
+     * Handles plain-language moderation replies by group admins and moderators
+     * without requiring slash commands (e.g., "mute", "mute for an hour", "block", "remove", "unblock").
+     */
+    private function handleNaturalModeration(Update $update): bool
+    {
+        $msg = $update->message;
+        if ($msg === null || !$update->isGroup()) {
+            return false;
+        }
+
+        $chatId = $update->getChatId();
+        $actorId = $update->getUserId();
+        $messageId = (int) ($msg['message_id'] ?? 0);
+        if ($chatId === 0 || $actorId <= 0 || $messageId === 0) {
+            return false;
+        }
+
+        if (!$this->permissions->isChatAdmin($chatId, $actorId)) {
+            return false;
+        }
+
+        $text = trim($update->getText());
+        if ($text === '') {
+            return false;
+        }
+
+        $hasReply = isset($msg['reply_to_message']['message_id']);
+        $intent = IntentModerationLibrary::parse($text, $hasReply);
+        if ($intent === null) {
+            return false;
+        }
+
+        $action = $intent['action'];
+        $duration = $intent['duration_sec'];
+        $reason = $intent['reason'];
+        $lang = $this->settings->getChatLanguage($chatId);
+
+        if ($action === 'delete') {
+            $repliedMsgId = (int) ($msg['reply_to_message']['message_id'] ?? 0);
+            if ($repliedMsgId <= 0) {
+                return false;
+            }
+            $this->api->deleteMessage($chatId, $repliedMsgId);
+            $this->api->deleteMessage($chatId, $messageId);
+            $this->api->sendMessage($chatId, $this->i18n->get($lang, 'mod_msg_deleted'));
+            return true;
+        }
+
+        if ($action === 'pin') {
+            $repliedMsgId = (int) ($msg['reply_to_message']['message_id'] ?? 0);
+            if ($repliedMsgId <= 0) {
+                return false;
+            }
+            $res = $this->api->pinChatMessage($chatId, $repliedMsgId);
+            $replyKey = !empty($res['ok']) ? 'mod_msg_pinned' : 'err_bot_missing_perm';
+            $this->api->sendMessage($chatId, $this->i18n->get($lang, $replyKey), null, ['reply_to_message_id' => $messageId]);
+            return true;
+        }
+
+        if ($action === 'unpin') {
+            $repliedMsgId = isset($msg['reply_to_message']['message_id']) ? (int) $msg['reply_to_message']['message_id'] : null;
+            $res = $this->api->unpinChatMessage($chatId, $repliedMsgId);
+            $replyKey = !empty($res['ok']) ? 'mod_msg_unpinned' : 'err_bot_missing_perm';
+            $this->api->sendMessage($chatId, $this->i18n->get($lang, $replyKey), null, ['reply_to_message_id' => $messageId]);
+            return true;
+        }
+
+        $targetId = $this->resolveNaturalTarget($msg, $intent['target_token']);
+        if ($targetId === null || $targetId <= 0) {
+            $this->api->sendMessage($chatId, $this->i18n->get($lang, 'err_need_target'), null, ['reply_to_message_id' => $messageId]);
+            return true;
+        }
+
+        $res = match ($action) {
+            'mute' => $this->moderation->muteUser($chatId, $targetId, $actorId, $reason, $duration, false, $messageId),
+            'unmute' => $this->moderation->unmuteUser($chatId, $targetId, $actorId, false, $messageId),
+            'ban' => $this->moderation->banUser($chatId, $targetId, $actorId, $reason, $duration, false, $messageId),
+            'unban' => $this->executeCombinedUnblock($chatId, $targetId, $actorId, $messageId),
+            'kick' => $this->moderation->kickUser($chatId, $targetId, $actorId, $reason, false, $messageId),
+            'warn' => $this->moderation->warnUser($chatId, $targetId, $actorId, $reason, false, $messageId),
+            'unwarn' => $this->executeUnwarnReply($chatId, $targetId, $actorId, $lang, $messageId),
+            default => ['ok' => false],
+        };
+
+        if (empty($res['ok']) && isset($res['error'])) {
+            $errKey = $res['error'] === 'cannot_mod_admin' ? 'err_cannot_mod_admin' : 'err_bot_missing_perm';
+            $this->api->sendMessage($chatId, $this->i18n->get($lang, $errKey), null, ['reply_to_message_id' => $messageId]);
+        }
+
+        return true;
+    }
+
+    /**
+     * @param array<string, mixed> $msg
+     */
+    private function resolveNaturalTarget(array $msg, ?string $token): ?int
+    {
+        if (isset($msg['reply_to_message']['from']['id'])) {
+            return (int) $msg['reply_to_message']['from']['id'];
+        }
+        if ($token === null || $token === '') {
+            return null;
+        }
+        if (preg_match('/^\d+$/', $token)) {
+            return (int) $token;
+        }
+        if (str_starts_with($token, '@')) {
+            $uname = ltrim($token, '@');
+            $row = Connection::fetchOne('SELECT user_id FROM users WHERE LOWER(username) = LOWER(?)', [$uname]);
+            if ($row !== null) {
+                return (int) $row['user_id'];
+            }
+        }
+        return null;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function executeCombinedUnblock(int $chatId, int $targetId, int $actorId, int $replyToMsgId): array
+    {
+        $res = $this->moderation->unbanUser($chatId, $targetId, $actorId, false, $replyToMsgId);
+        $this->moderation->unmuteUser($chatId, $targetId, $actorId, true);
+        return $res;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function executeUnwarnReply(int $chatId, int $targetId, int $actorId, string $lang, int $replyToMsgId): array
+    {
+        $left = $this->moderation->removeLastWarn($chatId, $targetId, $actorId);
+        $this->api->sendMessage($chatId, $this->i18n->get($lang, 'mod_unwarn_ok', [
+            'user' => InputValidator::userMention($targetId, (string) $targetId),
+            'left' => $left,
+        ]), null, ['reply_to_message_id' => $replyToMsgId]);
+        return ['ok' => true];
     }
 
     private function notifyAdmins(int $chatId, int $reporterId, int $messageId, string $text): void

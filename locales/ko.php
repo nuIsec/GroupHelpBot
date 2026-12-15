@@ -328,4 +328,10 @@ return [
     'ai_rule_toggled' => '🔄 자동 상호작용 규칙이 업데이트되었습니다.',
     'ai_bad_format' => '❌ 잘못된 형식입니다. 사용법: <code>트리거 | 응답 문구</code>',
     'ai_empty' => 'ℹ️ 설정된 사용자 지정 자동 상호작용 규칙이 아직 없습니다.',
+    'err_cannot_mod_admin' => '⛔ 관리자에게는 제재를 적용할 수 없습니다.',
+    'err_bot_missing_perm' => '⚠️ 작업에 실패했습니다. 봇에게 관리자 권한이 있는지 확인해 주세요.',
+    'mod_unwarn_ok' => '✅ {user}님의 최근 경고가 해제되었습니다. 남은 경고: <b>{left}</b>',
+    'mod_msg_deleted' => '🗑️ 메시지가 삭제되었습니다.',
+    'mod_msg_pinned' => '📌 메시지가 고정되었습니다.',
+    'mod_msg_unpinned' => '📍 메시지 고정이 해제되었습니다.',
 ];

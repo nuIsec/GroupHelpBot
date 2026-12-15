@@ -15,7 +15,12 @@ if (PHP_SAPI !== 'cli') {
 require_once __DIR__ . '/autoload.php';
 
 use AegisGuard\Bot\BotApplication;
+use AegisGuard\Bot\Config\Env;
 use AegisGuard\Bot\Database\Connection;
+use AegisGuard\Bot\Database\Migrator;
+
+Env::load(__DIR__ . '/.env');
+Migrator::ensureSchema(__DIR__ . '/database/schema.sql');
 
 $app = new BotApplication(__DIR__);
 

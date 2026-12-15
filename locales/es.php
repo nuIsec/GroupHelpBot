@@ -328,4 +328,10 @@ return [
     'ai_rule_toggled' => '🔄 Regla de auto-interacción actualizada.',
     'ai_bad_format' => '❌ Formato inválido. Usa: <code>disparador | texto de respuesta</code>',
     'ai_empty' => 'ℹ️ Aún no hay reglas de auto-interacción configuradas.',
+    'err_cannot_mod_admin' => '⛔ No se puede moderar a un administrador.',
+    'err_bot_missing_perm' => '⚠️ Acción fallida. Verifica que el bot tenga permisos de administrador para moderar.',
+    'mod_unwarn_ok' => '✅ Último aviso eliminado para {user}. Restantes: <b>{left}</b>',
+    'mod_msg_deleted' => '🗑️ Mensaje eliminado.',
+    'mod_msg_pinned' => '📌 Mensaje fijado.',
+    'mod_msg_unpinned' => '📍 Mensaje desfijado.',
 ];

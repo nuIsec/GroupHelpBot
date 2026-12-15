@@ -17,6 +17,7 @@ require_once __DIR__ . '/autoload.php';
 use AegisGuard\Bot\BotApplication;
 use AegisGuard\Bot\Config\BotCommands;
 use AegisGuard\Bot\Config\Env;
+use AegisGuard\Bot\Database\Migrator;
 use AegisGuard\Bot\Telegram\ApiClient;
 
 Env::load(__DIR__ . '/.env');
@@ -52,6 +53,7 @@ if ($method === 'GET' || $method === 'HEAD') {
     }
 
     try {
+        Migrator::ensureSchema(__DIR__ . '/database/schema.sql');
         $api = new ApiClient($token);
         $info = $api->request('getWebhookInfo');
         $currentUrl = (string) ($info['result']['url'] ?? '');
@@ -86,7 +88,7 @@ if ($method === 'GET' || $method === 'HEAD') {
     } catch (\Throwable $e) {
         error_log('[AegisGuard Webhook Setup Error] ' . $e->getMessage());
         http_response_code(500);
-        echo json_encode(['ok' => false, 'error' => 'Webhook setup failed. Verify BOT_TOKEN and HTTPS settings in .env.']);
+        echo json_encode(['ok' => false, 'error' => 'Webhook setup failed. Verify BOT_TOKEN, DB, and HTTPS settings in .env.']);
     }
     exit;
 }
@@ -129,17 +131,27 @@ if (!is_array($update) || !isset($update['update_id'])) {
     exit;
 }
 
-http_response_code(200);
-header('Content-Type: application/json');
-echo json_encode(['ok' => true]);
+ignore_user_abort(true);
+@set_time_limit(60);
 
-if (Env::getBool('FAST_WEBHOOK_RESPONSE', true) && function_exists('fastcgi_finish_request')) {
+$fastResponse = Env::getBool('FAST_WEBHOOK_RESPONSE', false);
+if ($fastResponse && function_exists('fastcgi_finish_request')) {
+    http_response_code(200);
+    header('Content-Type: application/json');
+    echo json_encode(['ok' => true]);
     fastcgi_finish_request();
 }
 
 try {
+    Migrator::ensureSchema(__DIR__ . '/database/schema.sql');
     $app = new BotApplication(__DIR__);
     $app->handleUpdate($update);
 } catch (\Throwable $e) {
     error_log('[AegisGuard Webhook Error] ' . $e->getMessage() . ' in ' . $e->getFile() . ':' . $e->getLine());
+}
+
+if (!$fastResponse || !function_exists('fastcgi_finish_request')) {
+    http_response_code(200);
+    header('Content-Type: application/json');
+    echo json_encode(['ok' => true]);
 }

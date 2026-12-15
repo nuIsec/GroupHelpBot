@@ -328,4 +328,10 @@ return [
     'ai_rule_toggled' => '🔄 Otomatik etkileşim kuralı güncellendi.',
     'ai_bad_format' => '❌ Geçersiz biçim. Kullanım: <code>tetikleyici | yanıt metni</code>',
     'ai_empty' => 'ℹ️ Henüz özel otomatik etkileşim kuralı eklenmedi.',
+    'err_cannot_mod_admin' => '⛔ Bir yöneticiye moderasyon uygulanamaz.',
+    'err_bot_missing_perm' => '⚠️ İşlem başarısız oldu. Lütfen botun yönetici moderasyon yetkilerine sahip olduğunu kontrol edin.',
+    'mod_unwarn_ok' => '✅ {user} için son uyarı kaldırıldı. Kalan: <b>{left}</b>',
+    'mod_msg_deleted' => '🗑️ Mesaj silindi.',
+    'mod_msg_pinned' => '📌 Mesaj sabitlendi.',
+    'mod_msg_unpinned' => '📍 Mesaj sabitlemesi kaldırıldı.',
 ];

@@ -506,3 +506,43 @@ test('Adaptive full-width buttons, custom channel/group auto-interactions, join 
   assert.ok(guardSrc.includes('err_cmd_bot_only') && guardSrc.includes('pending_group_notices'), 'ChannelGuardService must block /start in channels, send err_cmd_bot_only, and track pending_group_notices');
   assert.ok(msgSrc.includes('SELECT chat_id, notice_message_id FROM pending_group_notices WHERE user_id = ?') && msgSrc.includes('DELETE FROM pending_group_notices WHERE user_id = ?'), 'MessageHandler must delete pending group/channel notices when user messages bot in private');
 });
+
+test('Button persistence fixes, runtime cache clearing, full protections, non-admin command deletion, and IntentModerationLibrary', () => {
+  const connSrc = fs.readFileSync(path.join(ROOT, 'bot/Database/Connection.php'), 'utf8');
+  const migratorSrc = fs.readFileSync(path.join(ROOT, 'bot/Database/Migrator.php'), 'utf8');
+  const webhookSrc = fs.readFileSync(path.join(ROOT, 'webhook.php'), 'utf8');
+  const appSrc = fs.readFileSync(path.join(ROOT, 'bot/BotApplication.php'), 'utf8');
+  const settingsSrc = fs.readFileSync(path.join(ROOT, 'bot/Services/ChatSettingsService.php'), 'utf8');
+  const protSrc = fs.readFileSync(path.join(ROOT, 'bot/Services/ProtectionService.php'), 'utf8');
+  const cmdSrc = fs.readFileSync(path.join(ROOT, 'bot/Handlers/CommandHandler.php'), 'utf8');
+  const guardSrc = fs.readFileSync(path.join(ROOT, 'bot/Services/ChannelGuardService.php'), 'utf8');
+  const msgSrc = fs.readFileSync(path.join(ROOT, 'bot/Handlers/MessageHandler.php'), 'utf8');
+  const intentSrc = fs.readFileSync(path.join(ROOT, 'bot/Security/IntentModerationLibrary.php'), 'utf8');
+
+  // Persistence & webhook safety
+  assert.ok(connSrc.includes('function lastInsertId('), 'Connection must implement lastInsertId()');
+  assert.ok(migratorSrc.includes('function ensureSchema('), 'Migrator must implement ensureSchema()');
+  assert.ok(webhookSrc.includes('ignore_user_abort(true)'), 'webhook.php must set ignore_user_abort(true)');
+  assert.ok(webhookSrc.includes("Env::getBool('FAST_WEBHOOK_RESPONSE', false)"), 'webhook.php must default FAST_WEBHOOK_RESPONSE to false so DB commits before HTTP response closes');
+  assert.ok(appSrc.includes('clearRuntimeCaches()') && appSrc.includes('clearCache()'), 'BotApplication must clear runtime caches per update');
+  assert.ok(settingsSrc.includes('syncLockRow(') && settingsSrc.includes('channelGuardFeatureToColumnMap()'), 'ChatSettingsService must sync locks & channel_guards cleanly');
+
+  // Protection completeness
+  for (const key of ['quote_spam', 'boost_request', 'webapp', 'reply_markup', 'caption_links', 'phishing', 'channel_mentions', 'anti_emoji_flood', 'anti_invisible_char_spam', 'anti_flood_sticker_burst', 'anti_edit_link_bypass']) {
+    assert.ok(protSrc.includes(`'${key}'`), `ProtectionService must enforce '${key}'`);
+  }
+
+  // Non-admin / non-moderator command deletion in groups and channels
+  assert.ok(cmdSrc.includes('$isGroupAdminOrMod') && cmdSrc.includes('!$isGroupAdminOrMod'), 'CommandHandler must delete all commands from non-admin/non-moderator members in groups');
+  assert.ok(guardSrc.includes('!$this->permissions->isChatAdmin($channelId, $senderId)'), 'ChannelGuardService must delete all non-admin commands in channels');
+  assert.ok(msgSrc.includes('$update->isEdited') && msgSrc.includes("str_starts_with($editedText, '/')"), 'MessageHandler must delete edited slash commands from non-admins');
+
+  // Natural-language IntentModerationLibrary across languages & wiring
+  assert.ok(msgSrc.includes('IntentModerationLibrary::parse(') && msgSrc.includes('handleNaturalModeration('), 'MessageHandler must invoke IntentModerationLibrary for group admin/moderator replies');
+  for (const intent of ['mute', 'unmute', 'ban', 'unban', 'kick', 'warn', 'unwarn', 'delete', 'pin', 'unpin']) {
+    assert.ok(intentSrc.includes(`'${intent}' =>`), `IntentModerationLibrary must define intent '${intent}'`);
+  }
+  for (const phrase of ['mute', 'block', 'remove', 'unblock', 'اسكت', 'حظر', 'فك الحظر', 'طرد', '禁言', 'мут', '음소거', 'bisukan', 'sustur']) {
+    assert.ok(intentSrc.includes(`'${phrase}'`), `IntentModerationLibrary must recognize '${phrase}'`);
+  }
+});

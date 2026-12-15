@@ -196,6 +196,13 @@ final class ChatSettingsService
         return $stored !== '' ? $stored : null;
     }
 
+    public function clearRuntimeCaches(): void
+    {
+        $this->settingsCache = [];
+        $this->langCache = [];
+        $this->botStateCache = [];
+    }
+
     /**
      * @return array<string, mixed>
      */
@@ -226,21 +233,39 @@ final class ChatSettingsService
         return !empty($settings['features'][$featureKey]);
     }
 
-    public function setFeature(int $chatId, string $featureKey, bool $enabled, int $actorId = 0): void
+    public function setFeature(int $chatId, string $featureKey, bool $enabled, int $actorId = 0, bool $syncChannelGuard = true): void
     {
         $settings = $this->getSettings($chatId);
         $features = $settings['features'];
         $features[$featureKey] = $enabled;
 
-        Connection::execute(
-            'UPDATE chat_settings SET features_json = ? WHERE chat_id = ?',
-            [json_encode($features, JSON_UNESCAPED_UNICODE), $chatId]
-        );
+        $encoded = json_encode($features, JSON_UNESCAPED_UNICODE);
+        if ($encoded === false) {
+            $encoded = '{}';
+        }
 
-        // Keep chat_locks table synchronized if this feature has a lock alias
+        $affected = Connection::execute(
+            'UPDATE chat_settings SET features_json = ? WHERE chat_id = ?',
+            [$encoded, $chatId]
+        );
+        if ($affected === 0) {
+            // Ensure row exists if chat_settings row was missing
+            $this->ensureChat($chatId, 'supergroup', 'Group');
+            Connection::execute(
+                'UPDATE chat_settings SET features_json = ? WHERE chat_id = ?',
+                [$encoded, $chatId]
+            );
+        }
+
+        // Update in-memory cache immediately BEFORE syncing auxiliary tables
+        $settings['features'] = $features;
+        $settings['features_json'] = $encoded;
+        $this->settingsCache[$chatId] = $settings;
+
+        // Keep chat_locks table synchronized without recursively overwriting features_json
         $lockKey = FeatureRegistry::findLockKeyForFeature($featureKey);
         if ($lockKey !== null) {
-            $this->setLock($chatId, $lockKey, $enabled, $actorId);
+            $this->syncLockRow($chatId, $lockKey, $enabled, $actorId);
         }
 
         // Sync indexed columns when applicable
@@ -252,7 +277,16 @@ final class ChatSettingsService
             $this->updateSettingColumn($chatId, 'night_mode_enabled', $enabled ? 1 : 0);
         }
 
-        unset($this->settingsCache[$chatId]);
+        // Keep channel_guards flags synchronized with matching feature keys
+        if ($syncChannelGuard) {
+            $guardMap = self::channelGuardFeatureToColumnMap();
+            if (isset($guardMap[$featureKey])) {
+                $col = $guardMap[$featureKey];
+                Connection::execute('INSERT IGNORE INTO channel_guards (channel_id) VALUES (?)', [$chatId]);
+                Connection::execute("UPDATE channel_guards SET `{$col}` = ? WHERE channel_id = ?", [$enabled ? 1 : 0, $chatId]);
+            }
+        }
+
         if ($actorId > 0) {
             $this->logAudit($chatId, $actorId, 'feature_toggle', ['feature' => $featureKey, 'enabled' => $enabled]);
         }
@@ -260,6 +294,7 @@ final class ChatSettingsService
 
     public function toggleFeature(int $chatId, string $featureKey, int $actorId = 0): bool
     {
+        unset($this->settingsCache[$chatId]);
         $next = !$this->isFeatureEnabled($chatId, $featureKey);
         $this->setFeature($chatId, $featureKey, $next, $actorId);
         return $next;
@@ -286,8 +321,8 @@ final class ChatSettingsService
     public function isLocked(int $chatId, string $lockKey): bool
     {
         $lockMap = FeatureRegistry::lockKeyToFeatureMap();
-        if (isset($lockMap[$lockKey]) && $this->isFeatureEnabled($chatId, $lockMap[$lockKey])) {
-            return true;
+        if (isset($lockMap[$lockKey])) {
+            return $this->isFeatureEnabled($chatId, $lockMap[$lockKey]);
         }
         $row = Connection::fetchOne(
             'SELECT is_locked FROM chat_locks WHERE chat_id = ? AND lock_key = ?',
@@ -298,26 +333,21 @@ final class ChatSettingsService
 
     public function setLock(int $chatId, string $lockKey, bool $locked, int $actorId = 0, string $actionMode = 'delete'): void
     {
-        Connection::execute(
-            'INSERT INTO chat_locks (chat_id, lock_key, is_locked, action_mode, updated_by)
-             VALUES (?, ?, ?, ?, ?)
-             ON DUPLICATE KEY UPDATE is_locked = VALUES(is_locked), action_mode = VALUES(action_mode), updated_by = VALUES(updated_by)',
-            [$chatId, $lockKey, $locked ? 1 : 0, $actionMode, $actorId ?: null]
-        );
+        $this->syncLockRow($chatId, $lockKey, $locked, $actorId, $actionMode);
 
         $lockMap = FeatureRegistry::lockKeyToFeatureMap();
         if (isset($lockMap[$lockKey])) {
             $featureKey = $lockMap[$lockKey];
+            unset($this->settingsCache[$chatId]);
             $settings = $this->getSettings($chatId);
             $features = $settings['features'];
-            if (($features[$featureKey] ?? false) !== $locked) {
-                $features[$featureKey] = $locked;
-                Connection::execute(
-                    'UPDATE chat_settings SET features_json = ? WHERE chat_id = ?',
-                    [json_encode($features, JSON_UNESCAPED_UNICODE), $chatId]
-                );
-                unset($this->settingsCache[$chatId]);
-            }
+            $features[$featureKey] = $locked;
+            $encoded = json_encode($features, JSON_UNESCAPED_UNICODE) ?: '{}';
+            Connection::execute(
+                'UPDATE chat_settings SET features_json = ? WHERE chat_id = ?',
+                [$encoded, $chatId]
+            );
+            unset($this->settingsCache[$chatId]);
         }
     }
 
@@ -327,12 +357,16 @@ final class ChatSettingsService
     public function getAllLocks(int $chatId): array
     {
         $result = [];
-        foreach (FeatureRegistry::lockKeyToFeatureMap() as $lockKey => $featureKey) {
+        $mapped = FeatureRegistry::lockKeyToFeatureMap();
+        foreach ($mapped as $lockKey => $featureKey) {
             $result[$lockKey] = $this->isFeatureEnabled($chatId, $featureKey);
         }
         $rows = Connection::fetchAll('SELECT lock_key, is_locked FROM chat_locks WHERE chat_id = ?', [$chatId]);
         foreach ($rows as $row) {
-            $result[(string) $row['lock_key']] = !empty($row['is_locked']);
+            $lk = (string) $row['lock_key'];
+            if (!isset($mapped[$lk])) {
+                $result[$lk] = !empty($row['is_locked']);
+            }
         }
         ksort($result);
         return $result;
@@ -376,8 +410,43 @@ final class ChatSettingsService
             'UPDATE chat_settings SET features_json = ? WHERE chat_id = ?',
             [json_encode($features, JSON_UNESCAPED_UNICODE), $chatId]
         );
+        foreach (FeatureRegistry::lockKeyToFeatureMap() as $lockKey => $featureKey) {
+            $this->syncLockRow($chatId, $lockKey, !empty($features[$featureKey]), $actorId);
+        }
+        Connection::execute('INSERT IGNORE INTO channel_guards (channel_id) VALUES (?)', [$chatId]);
+        foreach (self::channelGuardFeatureToColumnMap() as $featureKey => $col) {
+            Connection::execute("UPDATE channel_guards SET `{$col}` = ? WHERE channel_id = ?", [!empty($features[$featureKey]) ? 1 : 0, $chatId]);
+        }
         unset($this->settingsCache[$chatId]);
         $this->logAudit($chatId, $actorId, 'preset_applied', ['preset' => $preset]);
+    }
+
+    /**
+     * @return array<string, string>
+     */
+    public static function channelGuardFeatureToColumnMap(): array
+    {
+        return [
+            'channel_auto_footer' => 'auto_footer_enabled',
+            'channel_author_signature' => 'auto_sign_author',
+            'channel_anti_duplicate_media' => 'anti_duplicate_media',
+            'channel_anti_external_forward' => 'anti_external_forward',
+            'channel_anti_unauth_edit' => 'anti_unauthorized_edit',
+            'channel_protected_content' => 'protected_content',
+            'anti_admin_deletion_guard' => 'anti_admin_deletion',
+            'anti_unauth_admin_promote' => 'anti_unauth_promote',
+            'anti_admin_nuke_shield' => 'anti_admin_nuke',
+        ];
+    }
+
+    private function syncLockRow(int $chatId, string $lockKey, bool $locked, int $actorId = 0, string $actionMode = 'delete'): void
+    {
+        Connection::execute(
+            'INSERT INTO chat_locks (chat_id, lock_key, is_locked, action_mode, updated_by)
+             VALUES (?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE is_locked = VALUES(is_locked), action_mode = VALUES(action_mode), updated_by = VALUES(updated_by)',
+            [$chatId, $lockKey, $locked ? 1 : 0, $actionMode, $actorId ?: null]
+        );
     }
 
     /**

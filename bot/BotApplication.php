@@ -36,6 +36,7 @@ final class BotApplication
     public readonly AutomationService $automation;
     private readonly CallbackHandler $callbacks;
     private readonly MessageHandler $messages;
+    private readonly PermissionService $permissions;
 
     public function __construct(?string $rootDir = null)
     {
@@ -46,7 +47,8 @@ final class BotApplication
         $this->api = new ApiClient();
         $this->i18n = new Translator($base . '/locales');
         $this->settings = new ChatSettingsService();
-        $permissions = new PermissionService($this->api);
+        $this->permissions = new PermissionService($this->api);
+        $permissions = $this->permissions;
         $moderation = new ModerationService($this->api, $this->settings, $permissions, $this->i18n);
         $protection = new ProtectionService($this->api, $this->settings, $permissions, $moderation, $this->i18n);
         $autoInteraction = new AutoInteractionService($this->api, $this->settings, $permissions, $this->i18n);
@@ -109,6 +111,9 @@ final class BotApplication
      */
     public function handleUpdate(array $rawUpdate): void
     {
+        $this->settings->clearRuntimeCaches();
+        $this->permissions->clearCache();
+
         $update = new Update($rawUpdate);
         if ($update->kind === 'callback_query') {
             $this->callbacks->handle($update);
