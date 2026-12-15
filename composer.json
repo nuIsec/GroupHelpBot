@@ -1,0 +1,25 @@
+{
+  "name": "aegisguard/telegram-group-helper-bot",
+  "description": "High-performance PHP 8.1+ & MySQL Telegram Group Helper and Channel Protection Bot with 8 languages, interactive inline /admin panel, and 300+ features.",
+  "type": "project",
+  "license": "MIT",
+  "require": {
+    "php": ">=8.1",
+    "ext-curl": "*",
+    "ext-json": "*",
+    "ext-mbstring": "*",
+    "ext-pdo": "*",
+    "ext-pdo_mysql": "*"
+  },
+  "autoload": {
+    "psr-4": {
+      "AegisGuard\\Bot\\": "bot/"
+    }
+  },
+  "scripts": {
+    "migrate": "php cli.php migrate",
+    "poll": "php poll.php",
+    "health": "php cli.php health",
+    "features": "php cli.php features-count"
+  }
+}

@@ -1,0 +1,306 @@
+<?php
+
+declare(strict_types=1);
+
+namespace AegisGuard\Bot\Services;
+
+use AegisGuard\Bot\Config\Env;
+use AegisGuard\Bot\Config\FeatureRegistry;
+use AegisGuard\Bot\Database\Connection;
+
+/**
+ * Manages chat records, 300+ feature flags, lock states, presets, and audit trails in MySQL.
+ */
+final class ChatSettingsService
+{
+    /** @var array<int, array<string, mixed>> */
+    private array $settingsCache = [];
+    /** @var array<int, string> */
+    private array $langCache = [];
+
+    public function ensureChat(int $chatId, string $type, string $title, ?string $username = null): void
+    {
+        $defaultLang = Env::get('DEFAULT_LANG', 'en');
+
+        Connection::execute(
+            'INSERT INTO chats (chat_id, type, title, username, language)
+             VALUES (?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+               type = VALUES(type),
+               title = IF(VALUES(title) <> "", VALUES(title), title),
+               username = VALUES(username),
+               is_active = 1',
+            [$chatId, $type, $title, $username, $defaultLang]
+        );
+
+        $exists = Connection::fetchOne('SELECT chat_id FROM chat_settings WHERE chat_id = ?', [$chatId]);
+        if ($exists === null) {
+            $defaults = json_encode(FeatureRegistry::defaultFeatureMap(), JSON_UNESCAPED_UNICODE);
+            Connection::execute(
+                'INSERT INTO chat_settings (chat_id, features_json, warn_limit, flood_limit, flood_window_sec, captcha_timeout_sec)
+                 VALUES (?, ?, ?, ?, ?, ?)',
+                [
+                    $chatId,
+                    $defaults,
+                    Env::getInt('DEFAULT_WARN_LIMIT', 3),
+                    Env::getInt('MAX_FLOOD_MESSAGES', 5),
+                    Env::getInt('MAX_FLOOD_WINDOW_SEC', 5),
+                    Env::getInt('DEFAULT_CAPTCHA_TIMEOUT', 120),
+                ]
+            );
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $user
+     */
+    public function ensureUser(array $user, ?int $chatId = null): void
+    {
+        $userId = (int) ($user['id'] ?? 0);
+        if ($userId === 0) {
+            return;
+        }
+        $username = isset($user['username']) ? (string) $user['username'] : null;
+        $first = (string) ($user['first_name'] ?? '');
+        $last = isset($user['last_name']) ? (string) $user['last_name'] : null;
+        $lang = isset($user['language_code']) ? substr((string) $user['language_code'], 0, 10) : Env::get('DEFAULT_LANG', 'en');
+        $isBot = !empty($user['is_bot']) ? 1 : 0;
+
+        Connection::execute(
+            'INSERT INTO users (user_id, username, first_name, last_name, language_code, is_bot)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+               username = VALUES(username),
+               first_name = VALUES(first_name),
+               last_name = VALUES(last_name)',
+            [$userId, $username, $first, $last, $lang, $isBot]
+        );
+
+        if ($chatId !== null && $chatId !== $userId) {
+            Connection::execute(
+                'INSERT IGNORE INTO chat_members (chat_id, user_id, role) VALUES (?, ?, "member")',
+                [$chatId, $userId]
+            );
+        }
+    }
+
+    public function getChatLanguage(int $chatId): string
+    {
+        if (isset($this->langCache[$chatId])) {
+            return $this->langCache[$chatId];
+        }
+        $row = Connection::fetchOne('SELECT language FROM chats WHERE chat_id = ?', [$chatId]);
+        $lang = (string) ($row['language'] ?? Env::get('DEFAULT_LANG', 'en'));
+        $this->langCache[$chatId] = $lang;
+        return $lang;
+    }
+
+    public function setChatLanguage(int $chatId, string $lang): void
+    {
+        Connection::execute('UPDATE chats SET language = ? WHERE chat_id = ?', [$lang, $chatId]);
+        $this->langCache[$chatId] = $lang;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function getSettings(int $chatId): array
+    {
+        if (isset($this->settingsCache[$chatId])) {
+            return $this->settingsCache[$chatId];
+        }
+
+        $row = Connection::fetchOne('SELECT * FROM chat_settings WHERE chat_id = ?', [$chatId]);
+        if ($row === null) {
+            $this->ensureChat($chatId, 'supergroup', 'Group');
+            $row = Connection::fetchOne('SELECT * FROM chat_settings WHERE chat_id = ?', [$chatId]) ?? [];
+        }
+
+        $defaults = FeatureRegistry::defaultFeatureMap();
+        $decoded = json_decode((string) ($row['features_json'] ?? '{}'), true);
+        $features = is_array($decoded) ? array_merge($defaults, $decoded) : $defaults;
+        $row['features'] = $features;
+
+        $this->settingsCache[$chatId] = $row;
+        return $row;
+    }
+
+    public function isFeatureEnabled(int $chatId, string $featureKey): bool
+    {
+        $settings = $this->getSettings($chatId);
+        return !empty($settings['features'][$featureKey]);
+    }
+
+    public function setFeature(int $chatId, string $featureKey, bool $enabled, int $actorId = 0): void
+    {
+        $settings = $this->getSettings($chatId);
+        $features = $settings['features'];
+        $features[$featureKey] = $enabled;
+
+        Connection::execute(
+            'UPDATE chat_settings SET features_json = ? WHERE chat_id = ?',
+            [json_encode($features, JSON_UNESCAPED_UNICODE), $chatId]
+        );
+
+        // Keep chat_locks table synchronized if this feature has a lock alias
+        $lockKey = FeatureRegistry::findLockKeyForFeature($featureKey);
+        if ($lockKey !== null) {
+            $this->setLock($chatId, $lockKey, $enabled, $actorId);
+        }
+
+        // Sync indexed columns when applicable
+        if ($featureKey === 'captcha_gate_enabled') {
+            $this->updateSettingColumn($chatId, 'captcha_enabled', $enabled ? 1 : 0);
+        } elseif ($featureKey === 'anti_raid_enabled') {
+            $this->updateSettingColumn($chatId, 'antiraid_enabled', $enabled ? 1 : 0);
+        } elseif ($featureKey === 'night_mode_schedule') {
+            $this->updateSettingColumn($chatId, 'night_mode_enabled', $enabled ? 1 : 0);
+        }
+
+        unset($this->settingsCache[$chatId]);
+        if ($actorId > 0) {
+            $this->logAudit($chatId, $actorId, 'feature_toggle', ['feature' => $featureKey, 'enabled' => $enabled]);
+        }
+    }
+
+    public function toggleFeature(int $chatId, string $featureKey, int $actorId = 0): bool
+    {
+        $next = !$this->isFeatureEnabled($chatId, $featureKey);
+        $this->setFeature($chatId, $featureKey, $next, $actorId);
+        return $next;
+    }
+
+    public function updateSettingColumn(int $chatId, string $column, int|string $value): void
+    {
+        $allowed = [
+            'warn_limit', 'warn_mode', 'warn_duration_sec',
+            'flood_limit', 'flood_window_sec', 'flood_mode', 'flood_duration_sec',
+            'captcha_enabled', 'captcha_mode', 'captcha_timeout_sec', 'captcha_fail_action',
+            'antiraid_enabled', 'antiraid_threshold', 'antiraid_window_sec', 'antiraid_duration_sec',
+            'night_mode_enabled', 'night_start_hour', 'night_end_hour', 'night_timezone',
+            'slow_mode_seconds', 'max_message_length', 'min_account_age_days',
+            'clean_service_messages', 'clean_commands', 'delete_bot_replies_sec',
+        ];
+        if (!in_array($column, $allowed, true)) {
+            return;
+        }
+        Connection::execute("UPDATE chat_settings SET `{$column}` = ? WHERE chat_id = ?", [$value, $chatId]);
+        unset($this->settingsCache[$chatId]);
+    }
+
+    public function isLocked(int $chatId, string $lockKey): bool
+    {
+        $lockMap = FeatureRegistry::lockKeyToFeatureMap();
+        if (isset($lockMap[$lockKey]) && $this->isFeatureEnabled($chatId, $lockMap[$lockKey])) {
+            return true;
+        }
+        $row = Connection::fetchOne(
+            'SELECT is_locked FROM chat_locks WHERE chat_id = ? AND lock_key = ?',
+            [$chatId, $lockKey]
+        );
+        return !empty($row['is_locked']);
+    }
+
+    public function setLock(int $chatId, string $lockKey, bool $locked, int $actorId = 0, string $actionMode = 'delete'): void
+    {
+        Connection::execute(
+            'INSERT INTO chat_locks (chat_id, lock_key, is_locked, action_mode, updated_by)
+             VALUES (?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE is_locked = VALUES(is_locked), action_mode = VALUES(action_mode), updated_by = VALUES(updated_by)',
+            [$chatId, $lockKey, $locked ? 1 : 0, $actionMode, $actorId ?: null]
+        );
+
+        $lockMap = FeatureRegistry::lockKeyToFeatureMap();
+        if (isset($lockMap[$lockKey])) {
+            $featureKey = $lockMap[$lockKey];
+            $settings = $this->getSettings($chatId);
+            $features = $settings['features'];
+            if (($features[$featureKey] ?? false) !== $locked) {
+                $features[$featureKey] = $locked;
+                Connection::execute(
+                    'UPDATE chat_settings SET features_json = ? WHERE chat_id = ?',
+                    [json_encode($features, JSON_UNESCAPED_UNICODE), $chatId]
+                );
+                unset($this->settingsCache[$chatId]);
+            }
+        }
+    }
+
+    /**
+     * @return array<string, bool>
+     */
+    public function getAllLocks(int $chatId): array
+    {
+        $result = [];
+        foreach (FeatureRegistry::lockKeyToFeatureMap() as $lockKey => $featureKey) {
+            $result[$lockKey] = $this->isFeatureEnabled($chatId, $featureKey);
+        }
+        $rows = Connection::fetchAll('SELECT lock_key, is_locked FROM chat_locks WHERE chat_id = ?', [$chatId]);
+        foreach ($rows as $row) {
+            $result[(string) $row['lock_key']] = !empty($row['is_locked']);
+        }
+        ksort($result);
+        return $result;
+    }
+
+    public function applySecurityPreset(int $chatId, string $preset, int $actorId): void
+    {
+        $features = FeatureRegistry::defaultFeatureMap();
+
+        if ($preset === 'strict') {
+            foreach (['anti_spam', 'forward_source_locks', 'flood_raid_defense'] as $cat) {
+                $all = FeatureRegistry::all();
+                foreach ($all[$cat]['features'] as $fk => $_) {
+                    if ($fk !== 'lock_all_text' && $fk !== 'lock_all_messages') {
+                        $features[$fk] = true;
+                    }
+                }
+            }
+            $features['captcha_gate_enabled'] = true;
+            $features['lock_apk_exe'] = true;
+            $features['lock_bot_add'] = true;
+            $this->updateSettingColumn($chatId, 'captcha_enabled', 1);
+            $this->updateSettingColumn($chatId, 'antiraid_enabled', 1);
+        } elseif ($preset === 'relaxed') {
+            foreach ($features as $fk => $_) {
+                if (str_starts_with($fk, 'lock_')) {
+                    $features[$fk] = false;
+                }
+            }
+            $features['anti_crypto_scam'] = true;
+            $features['anti_phishing_domain'] = true;
+            $features['lock_apk_exe'] = true;
+            $features['captcha_gate_enabled'] = false;
+            $this->updateSettingColumn($chatId, 'captcha_enabled', 0);
+        }
+
+        Connection::execute(
+            'UPDATE chat_settings SET features_json = ? WHERE chat_id = ?',
+            [json_encode($features, JSON_UNESCAPED_UNICODE), $chatId]
+        );
+        unset($this->settingsCache[$chatId]);
+        $this->logAudit($chatId, $actorId, 'preset_applied', ['preset' => $preset]);
+    }
+
+    /**
+     * @param array<string, mixed> $details
+     */
+    public function logAudit(int $chatId, int $actorId, string $eventType, array $details = []): void
+    {
+        Connection::execute(
+            'INSERT INTO audit_logs (chat_id, actor_id, event_type, details_json) VALUES (?, ?, ?, ?)',
+            [$chatId, $actorId, $eventType, json_encode($details, JSON_UNESCAPED_UNICODE)]
+        );
+    }
+
+    /**
+     * @return list<array<string, mixed>>
+     */
+    public function getRecentAuditLogs(int $chatId, int $limit = 15): array
+    {
+        return Connection::fetchAll(
+            'SELECT actor_id, event_type, details_json, created_at FROM audit_logs WHERE chat_id = ? ORDER BY id DESC LIMIT ?',
+            [$chatId, $limit]
+        );
+    }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "AegisGuard Telegram Group & Channel Bot",
+  "description": "Modular PHP 8.1+ and MySQL Telegram Group Helper and Channel Protection Bot with 8 languages, transparent inline /admin panel, and 300+ security and moderation features.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
