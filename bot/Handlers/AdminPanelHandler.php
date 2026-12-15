@@ -11,32 +11,219 @@ use AegisGuard\Bot\I18n\Translator;
 use AegisGuard\Bot\Security\InputValidator;
 use AegisGuard\Bot\Security\PermissionService;
 use AegisGuard\Bot\Services\AdminRestrictionService;
+use AegisGuard\Bot\Services\AutoInteractionService;
 use AegisGuard\Bot\Services\ChannelGuardService;
 use AegisGuard\Bot\Services\ChatSettingsService;
 use AegisGuard\Bot\Telegram\ApiClient;
 
 /**
- * Interactive Transparent Inline Button /admin Panel.
- * Features:
- * - Mandatory Admin Registration Gate & Administrator Assignment
- * - 50-Button Unified Dashboard (25 rows x 2 columns) with instant ON/OFF toggles
- * - Timed Admin Message Restriction Manager (hours/days) & User Block/Unblock controls
- * - Full 310+ Features Hub, 8 Languages, CAPTCHA, Warnings, Channel Guard & Audit Logs
+ * Interactive Transparent Inline Button Control Center:
+ * - Role-aware /start screen (Bot Icon above buttons, Username & Language auto-detection,
+ *   Admin Panel button ONLY for Bot Administrator, "My Control Panel" for normal users)
+ * - Sectioned Settings Navigation with localized feature buttons and a Back button underneath every menu
+ * - Global Bot Settings (Bot Name, Default Language, Bot Icon) restricted strictly to Bot Administrator
+ * - 100% pure localized UI across all 8 languages (315 features + every label/toast/header)
  */
 final class AdminPanelHandler
 {
+    /**
+     * @var array<string, array{icon: string, title_key: string, features: list<string>}>
+     */
+    public const SECTIONS = [
+        'profanity' => [
+            'icon' => '🤬',
+            'title_key' => 'sec_profanity',
+            'features' => [
+                'profanity_filter_en',
+                'profanity_filter_ar',
+                'profanity_filter_multi',
+                'profanity_leetspeak_guard',
+                'open_chat_shield_mode',
+                'blocklist_words_enabled',
+                'anti_edit_blacklist_bypass',
+                'anti_all_caps_spam',
+                'anti_zalgo_text',
+                'anti_rtl_override',
+            ],
+        ],
+        'links' => [
+            'icon' => '🔗',
+            'title_key' => 'sec_links',
+            'features' => [
+                'anti_link',
+                'anti_tg_channel_link',
+                'anti_invite_link',
+                'anti_telegram_link',
+                'anti_shortener',
+                'anti_crypto_scam',
+                'anti_phishing_domain',
+                'anti_username_mention',
+                'anti_bot_mention',
+                'anti_edit_link_bypass',
+            ],
+        ],
+        'media' => [
+            'icon' => '🎬',
+            'title_key' => 'sec_media',
+            'features' => [
+                'lock_forward_all',
+                'lock_forward_channel',
+                'lock_via_bot',
+                'lock_photo',
+                'lock_video',
+                'lock_sticker',
+                'lock_gif',
+                'lock_voice',
+                'lock_video_note',
+                'lock_document',
+                'lock_apk_exe',
+                'lock_poll',
+                'lock_contact',
+                'lock_bot_add',
+            ],
+        ],
+        'flood' => [
+            'icon' => '🚨',
+            'title_key' => 'sec_flood_captcha',
+            'features' => [
+                'anti_flood_enabled',
+                'anti_raid_enabled',
+                'emergency_lockdown_mode',
+                'night_mode_schedule',
+                'captcha_gate_enabled',
+                'channel_force_subscribe',
+                'max_message_length_guard',
+                'anti_repeated_chars',
+            ],
+        ],
+        'admins' => [
+            'icon' => '👮',
+            'title_key' => 'sec_admin_security',
+            'features' => [
+                'anti_admin_deletion_guard',
+                'anti_unauth_admin_promote',
+                'anti_admin_nuke_shield',
+                'lock_admin_promote_right',
+                'mandatory_admin_registration',
+                'admin_timed_msg_lock',
+                'protect_admins_from_mod',
+                'lock_anon_channel_sender',
+            ],
+        ],
+        'auto' => [
+            'icon' => '🤖',
+            'title_key' => 'sec_auto_welcome',
+            'features' => [
+                'auto_interaction_enabled',
+                'auto_interact_greetings',
+                'auto_interact_rules_assist',
+                'auto_interact_thanks',
+                'welcome_enabled',
+                'goodbye_enabled',
+                'clean_join_service_msg',
+                'clean_leave_service_msg',
+                'clean_bot_commands',
+            ],
+        ],
+    ];
+
     public function __construct(
         private readonly ApiClient $api,
         private readonly ChatSettingsService $settings,
         private readonly PermissionService $permissions,
         private readonly ChannelGuardService $channelGuard,
         private readonly AdminRestrictionService $adminRestrict,
-        private readonly Translator $i18n
+        private readonly Translator $i18n,
+        private readonly ?AutoInteractionService $autoInteraction = null
     ) {
     }
 
-    public function openPanel(int $currentChatId, int $userId, bool $isPrivate, ?int $targetChatId = null, ?int $editMessageId = null): void
-    {
+    /**
+     * Renders the /start screen with Bot Icon (if enabled), dynamic Bot Name,
+     * discovered @username, Language button, and role-separated panel button.
+     *
+     * @param array<string, mixed> $from
+     */
+    public function renderStartScreen(
+        int $chatId,
+        array $from,
+        ?int $editMessageId = null,
+        bool $fromPhoto = false
+    ): void {
+        $userId = (int) ($from['id'] ?? $chatId);
+        $lang = $this->settings->getChatLanguage($chatId);
+        $botDisplayName = $this->settings->getBotDisplayName($lang, $this->i18n);
+        $botUsername = ltrim(Env::get('BOT_USERNAME', 'AegisGuardBot'), '@');
+
+        if (!empty($from['username'])) {
+            $userDisplay = '@' . InputValidator::escapeHtml(ltrim((string) $from['username'], '@'));
+        } else {
+            $fullName = trim(((string) ($from['first_name'] ?? '')) . ' ' . ((string) ($from['last_name'] ?? '')));
+            $userDisplay = InputValidator::userMention($userId, $fullName !== '' ? $fullName : (string) $userId);
+        }
+
+        $text = $this->i18n->get($lang, 'start_welcome', [
+            'bot_name' => InputValidator::escapeHtml($botDisplayName),
+            'user' => $userDisplay,
+            'total' => FeatureRegistry::countTotal(),
+            'langs' => count(Translator::LANGUAGES),
+        ]);
+
+        $isBotAdmin = $this->permissions->isSudo($userId);
+        $panelBtn = $isBotAdmin
+            ? ['text' => '⚙️ ' . $this->i18n->get($lang, 'btn_admin_panel'), 'callback_data' => 'adm:select_chat']
+            : ['text' => '🎛️ ' . $this->i18n->get($lang, 'btn_my_panel'), 'callback_data' => "usr:panel:{$chatId}"];
+
+        $langLabel = Translator::LANGUAGES[$lang]['flag'] . ' ' . $this->i18n->localizedLanguageName($lang, $lang);
+
+        $keyboard = InputValidator::layoutButtons([
+            ['text' => '➕ ' . $this->i18n->get($lang, 'btn_add_to_group'), 'url' => "https://t.me/{$botUsername}?startgroup=true"],
+            ['text' => '📡 ' . $this->i18n->get($lang, 'btn_add_to_channel'), 'url' => "https://t.me/{$botUsername}?startchannel=true"],
+            $panelBtn,
+            ['text' => '🌐 ' . $this->i18n->get($lang, 'btn_change_language', ['lang' => $langLabel]), 'callback_data' => "usr:lang:{$chatId}"],
+            ['text' => '📖 ' . $this->i18n->get($lang, 'btn_help'), 'callback_data' => 'help:main'],
+        ]);
+
+        $iconFileId = $this->settings->getBotIconFileId($this->api);
+
+        if ($editMessageId !== null && $editMessageId > 0) {
+            if ($fromPhoto) {
+                $res = $this->api->editMessageCaption($chatId, $editMessageId, $text, $keyboard);
+                if (!empty($res['ok'])) {
+                    return;
+                }
+            } elseif ($iconFileId !== null) {
+                $this->api->deleteMessage($chatId, $editMessageId);
+                $photoRes = $this->api->sendPhoto($chatId, $iconFileId, $text, $keyboard);
+                if (!empty($photoRes['ok'])) {
+                    return;
+                }
+            } else {
+                $res = $this->api->editMessageText($chatId, $editMessageId, $text, $keyboard);
+                if (!empty($res['ok'])) {
+                    return;
+                }
+            }
+        }
+
+        if ($iconFileId !== null) {
+            $photoRes = $this->api->sendPhoto($chatId, $iconFileId, $text, $keyboard);
+            if (!empty($photoRes['ok'])) {
+                return;
+            }
+        }
+
+        $this->api->sendMessage($chatId, $text, $keyboard);
+    }
+
+    public function openPanel(
+        int $currentChatId,
+        int $userId,
+        bool $isPrivate,
+        ?int $targetChatId = null,
+        ?int $editMessageId = null,
+        bool $fromPhoto = false
+    ): void {
         if ($isPrivate && $targetChatId === null) {
             $conn = Connection::fetchOne('SELECT connected_chat_id FROM admin_connections WHERE user_id = ?', [$userId]);
             if ($conn !== null) {
@@ -45,7 +232,7 @@ final class AdminPanelHandler
         }
 
         if ($isPrivate && ($targetChatId === null || $targetChatId === 0)) {
-            $this->showManagedChatSelector($currentChatId, $userId, $editMessageId);
+            $this->showManagedChatSelector($currentChatId, $userId, $editMessageId, $fromPhoto);
             return;
         }
 
@@ -56,9 +243,8 @@ final class AdminPanelHandler
             return;
         }
 
-        // Enforce Mandatory Admin Registration before entering Admin Panel
         if ($this->adminRestrict->requiresRegistration($chatId) && !$this->adminRestrict->isAdminRegistered($chatId, $userId)) {
-            $this->renderMandatoryRegistrationScreen($currentChatId, $chatId, $userId, $editMessageId);
+            $this->renderMandatoryRegistrationScreen($currentChatId, $chatId, $userId, $editMessageId, $fromPhoto);
             return;
         }
 
@@ -70,11 +256,16 @@ final class AdminPanelHandler
             );
         }
 
-        $this->renderMainMenu($currentChatId, $chatId, $editMessageId);
+        $this->renderMainMenu($currentChatId, $chatId, $editMessageId, $userId, $fromPhoto);
     }
 
-    public function renderMandatoryRegistrationScreen(int $displayChatId, int $targetChatId, int $userId, ?int $editMessageId = null): void
-    {
+    public function renderMandatoryRegistrationScreen(
+        int $displayChatId,
+        int $targetChatId,
+        int $userId,
+        ?int $editMessageId = null,
+        bool $fromPhoto = false
+    ): void {
         $lang = $this->settings->getChatLanguage($targetChatId);
         $chat = Connection::fetchOne('SELECT title FROM chats WHERE chat_id = ?', [$targetChatId]);
         $title = InputValidator::escapeHtml((string) ($chat['title'] ?? (string) $targetChatId));
@@ -85,20 +276,28 @@ final class AdminPanelHandler
             'user_id' => $userId,
         ]);
 
-        $keyboard = [
-            [['text' => '📝 ' . $this->i18n->get($lang, 'btn_complete_registration'), 'callback_data' => "adm:regself:{$targetChatId}"]],
-            [['text' => '✖️ ' . $this->i18n->get($lang, 'btn_close'), 'callback_data' => 'adm:close']],
-        ];
+        $keyboard = array_merge(
+            [[['text' => '📝 ' . $this->i18n->get($lang, 'btn_complete_registration'), 'callback_data' => "adm:regself:{$targetChatId}"]]],
+            InputValidator::layoutRow([
+                ['text' => '🔙 ' . $this->i18n->get($lang, 'btn_back'), 'callback_data' => 'usr:start'],
+                ['text' => '✖️ ' . $this->i18n->get($lang, 'btn_close'), 'callback_data' => 'adm:close'],
+            ])
+        );
 
-        $this->renderOrEdit($displayChatId, $editMessageId, $text, $keyboard);
+        $this->renderOrEdit($displayChatId, $editMessageId, $text, $keyboard, $fromPhoto);
     }
 
     /**
-     * Renders the 50-Button Professional Transparent Admin Control Center (25 rows x 2 columns).
-     * Every single button performs a distinct function; toggles flip ON/OFF immediately on tap.
+     * Renders the clean Sectioned Control Hub.
+     * Every section leads to focused, pure-language toggle buttons + Back button underneath.
      */
-    public function renderMainMenu(int $displayChatId, int $targetChatId, ?int $editMessageId = null): void
-    {
+    public function renderMainMenu(
+        int $displayChatId,
+        int $targetChatId,
+        ?int $editMessageId = null,
+        int $viewerId = 0,
+        bool $fromPhoto = false
+    ): void {
         $lang = $this->settings->getChatLanguage($targetChatId);
         $chat = Connection::fetchOne('SELECT title, type FROM chats WHERE chat_id = ?', [$targetChatId]);
         $title = InputValidator::escapeHtml((string) ($chat['title'] ?? (string) $targetChatId));
@@ -106,72 +305,107 @@ final class AdminPanelHandler
         $features = $cfg['features'];
         $enabledCount = count(array_filter($features));
         $totalCount = FeatureRegistry::countTotal();
+        $botName = $this->settings->getBotDisplayName($lang, $this->i18n);
 
         $text = $this->i18n->get($lang, 'admin_panel_header', [
+            'bot_name' => InputValidator::escapeHtml($botName),
             'chat' => $title,
             'chat_id' => $targetChatId,
             'enabled' => $enabledCount,
             'total' => $totalCount,
-            'lang' => Translator::LANGUAGES[$lang]['flag'] . ' ' . Translator::LANGUAGES[$lang]['name'],
+            'lang' => Translator::LANGUAGES[$lang]['flag'] . ' ' . $this->i18n->localizedLanguageName($lang, $lang),
         ]);
 
-        $t = function (string $featureKey, string $label) use ($targetChatId, $features): array {
-            $icon = !empty($features[$featureKey]) ? '✅ ' : '❌ ';
-            $gIdx = FeatureRegistry::globalFeatureIndex($featureKey);
-            return [
-                'text' => $icon . $label,
-                'callback_data' => "adm:mtog:{$targetChatId}:{$gIdx}",
-            ];
-        };
-
-        // 25 rows x 2 columns = 50 distinct transparent buttons
-        $keyboard = [
-            // Section 1: Offensive Language, Links & Channel Links
-            [$t('profanity_filter_multi', 'Block Profanity'), $t('profanity_leetspeak_guard', 'Block Obfuscated')],
-            [$t('anti_link', 'Block All Links'), $t('anti_tg_channel_link', 'Block TG Channels')],
-            [$t('anti_invite_link', 'Block Invites'), $t('anti_shortener', 'Block Shorteners')],
-            [$t('anti_crypto_scam', 'Block Scams'), $t('anti_phishing_domain', 'Block Phishing')],
-            [$t('anti_username_mention', 'Block @Mentions'), $t('anti_bot_mention', 'Block Bot Tags')],
-            // Section 2: Open Chat & Media Locks
-            [$t('open_chat_shield_mode', 'Open Chat Shield'), $t('lock_forward_all', 'Block Forwards')],
-            [$t('lock_forward_channel', 'Block Chn Fwds'), $t('lock_via_bot', 'Block Inline Bots')],
-            [$t('lock_photo', 'Block Photos'), $t('lock_video', 'Block Videos')],
-            [$t('lock_sticker', 'Block Stickers'), $t('lock_gif', 'Block GIFs')],
-            [$t('lock_voice', 'Block Voice'), $t('lock_video_note', 'Block VideoMsg')],
-            [$t('lock_document', 'Block Files'), $t('lock_apk_exe', 'Block APK/EXE')],
-            [$t('lock_poll', 'Block Polls'), $t('lock_contact', 'Block Contacts')],
-            // Section 3: Raid, Flood, Lockdown, Night Mode, Bots & Edit Bypass
-            [$t('anti_flood_enabled', 'Anti-Flood'), $t('anti_raid_enabled', 'Anti-Raid')],
-            [$t('emergency_lockdown_mode', 'Lockdown Mode'), $t('night_mode_schedule', 'Night Mode')],
-            [$t('lock_bot_add', 'Block New Bots'), $t('anti_edit_link_bypass', 'Anti-Edit Bypass')],
-            [$t('anti_zalgo_text', 'Zalgo/RTL Guard'), $t('anti_all_caps_spam', 'Anti-Caps Spam')],
-            // Section 4: Automatic Interaction, Onboarding & Gatekeeping
-            [$t('auto_interaction_enabled', 'Auto Interaction'), $t('auto_interact_greetings', 'Auto Greetings')],
-            [$t('welcome_enabled', 'Welcome Msg'), $t('goodbye_enabled', 'Goodbye Msg')],
-            [$t('clean_join_service_msg', 'Clean Joins'), $t('clean_leave_service_msg', 'Clean Leaves')],
-            [$t('captcha_gate_enabled', 'CAPTCHA Gate'), $t('channel_force_subscribe', 'Force Subscribe')],
-            // Section 5: Governance, Admin Restrictions, Block/Unblock & Management Modules (10 buttons)
-            [
-                ['text' => '🔇 Admin Mute (Hrs/Days)', 'callback_data' => "adm:admrest:{$targetChatId}"],
-                ['text' => '👮 Admin Reg & Assign', 'callback_data' => "adm:admreg:{$targetChatId}"],
-            ],
-            [
-                ['text' => '🚫 Block / Unblock', 'callback_data' => "adm:blkmenu:{$targetChatId}"],
-                ['text' => '⚠️ ' . $this->i18n->get($lang, 'btn_warnings'), 'callback_data' => "adm:warns:{$targetChatId}"],
-            ],
-            [
-                ['text' => '🧩 ' . $this->i18n->get($lang, 'btn_captcha'), 'callback_data' => "adm:captcha:{$targetChatId}"],
-                ['text' => '📡 ' . $this->i18n->get($lang, 'btn_channel_guard'), 'callback_data' => "adm:channel:{$targetChatId}"],
-            ],
-            [
-                ['text' => '🌐 ' . $this->i18n->get($lang, 'btn_language'), 'callback_data' => "adm:lang:{$targetChatId}"],
-                ['text' => '⚡ ' . $this->i18n->get($lang, 'btn_presets'), 'callback_data' => "adm:presets:{$targetChatId}"],
-            ],
-            [
-                ['text' => '🛡️ ' . $this->i18n->get($lang, 'btn_features_hub'), 'callback_data' => "adm:cats:{$targetChatId}:0"],
-                ['text' => '📊 ' . $this->i18n->get($lang, 'btn_stats_audit'), 'callback_data' => "adm:stats:{$targetChatId}"],
-            ],
+        $buttons = [
+            ['text' => '🤬 ' . $this->i18n->get($lang, 'sec_profanity'), 'callback_data' => "adm:sec:{$targetChatId}:profanity"],
+            ['text' => '🔗 ' . $this->i18n->get($lang, 'sec_links'), 'callback_data' => "adm:sec:{$targetChatId}:links"],
+            ['text' => '🎬 ' . $this->i18n->get($lang, 'sec_media'), 'callback_data' => "adm:sec:{$targetChatId}:media"],
+            ['text' => '🚨 ' . $this->i18n->get($lang, 'sec_flood_captcha'), 'callback_data' => "adm:sec:{$targetChatId}:flood"],
+            ['text' => '👮 ' . $this->i18n->get($lang, 'sec_admin_security'), 'callback_data' => "adm:sec:{$targetChatId}:admins"],
+            ['text' => '📡 ' . $this->i18n->get($lang, 'sec_channel_guard'), 'callback_data' => "adm:channel:{$targetChatId}"],
+            ['text' => '🤖 ' . $this->i18n->get($lang, 'sec_auto_welcome'), 'callback_data' => "adm:sec:{$targetChatId}:auto"],
+            ['text' => '🧩 ' . $this->i18n->get($lang, 'btn_captcha'), 'callback_data' => "adm:captcha:{$targetChatId}"],
+            ['text' => '⚠️ ' . $this->i18n->get($lang, 'btn_warnings'), 'callback_data' => "adm:warns:{$targetChatId}"],
+            ['text' => '🛡️ ' . $this->i18n->get($lang, 'btn_features_hub', ['total' => $totalCount]), 'callback_data' => "adm:cats:{$targetChatId}:0"],
+            ['text' => '🌐 ' . $this->i18n->get($lang, 'btn_language'), 'callback_data' => "adm:lang:{$targetChatId}"],
+            ['text' => '⚡ ' . $this->i18n->get($lang, 'btn_presets'), 'callback_data' => "adm:presets:{$targetChatId}"],
+            ['text' => '📊 ' . $this->i18n->get($lang, 'btn_stats_audit'), 'callback_data' => "adm:stats:{$targetChatId}"],
+            ['text' => '🔄 ' . $this->i18n->get($lang, 'btn_switch_chat'), 'callback_data' => 'adm:select_chat'],
         ];
+
+        if ($viewerId > 0 && $this->permissions->isSudo($viewerId)) {
+            $buttons[] = ['text' => '⚙️ ' . $this->i18n->get($lang, 'sec_bot_settings'), 'callback_data' => 'botcfg:menu'];
+        }
+
+        $keyboard = array_merge(
+            InputValidator::layoutButtons($buttons),
+            InputValidator::layoutRow([
+                ['text' => '🔙 ' . $this->i18n->get($lang, 'btn_back'), 'callback_data' => 'usr:start'],
+                ['text' => '✖️ ' . $this->i18n->get($lang, 'btn_close'), 'callback_data' => 'adm:close'],
+            ])
+        );
+
+        $this->renderOrEdit($displayChatId, $editMessageId, $text, $keyboard, $fromPhoto);
+    }
+
+    /**
+     * Renders a focused settings section with instant ON/OFF buttons + Back button underneath.
+     */
+    public function renderSectionMenu(
+        int $displayChatId,
+        int $targetChatId,
+        string $sectionKey,
+        int $editMessageId,
+        int $viewerId = 0
+    ): void {
+        if (!isset(self::SECTIONS[$sectionKey])) {
+            $this->renderMainMenu($displayChatId, $targetChatId, $editMessageId, $viewerId);
+            return;
+        }
+
+        $section = self::SECTIONS[$sectionKey];
+        $lang = $this->settings->getChatLanguage($targetChatId);
+        $chat = Connection::fetchOne('SELECT title FROM chats WHERE chat_id = ?', [$targetChatId]);
+        $title = InputValidator::escapeHtml((string) ($chat['title'] ?? (string) $targetChatId));
+        $cfg = $this->settings->getSettings($targetChatId);
+        $features = $cfg['features'];
+
+        $buttons = [];
+        foreach ($section['features'] as $fk) {
+            if (!FeatureRegistry::exists($fk)) {
+                continue;
+            }
+            $icon = !empty($features[$fk]) ? '✅ ' : '❌ ';
+            $label = $this->i18n->featureLabel($lang, $fk);
+            $gIdx = FeatureRegistry::globalFeatureIndex($fk);
+            $buttons[] = [
+                'text' => $icon . $label,
+                'callback_data' => "adm:stog:{$targetChatId}:{$sectionKey}:{$gIdx}",
+            ];
+        }
+
+        if ($sectionKey === 'admins') {
+            $buttons[] = ['text' => '🔇 ' . $this->i18n->get($lang, 'btn_adm_mute_mgr'), 'callback_data' => "adm:admrest:{$targetChatId}"];
+            $buttons[] = ['text' => '👮 ' . $this->i18n->get($lang, 'btn_adm_reg_mgr'), 'callback_data' => "adm:admreg:{$targetChatId}"];
+            $buttons[] = ['text' => '🚫 ' . $this->i18n->get($lang, 'btn_blk_mgr'), 'callback_data' => "adm:blkmenu:{$targetChatId}"];
+        } elseif ($sectionKey === 'flood') {
+            $buttons[] = ['text' => '🧩 ' . $this->i18n->get($lang, 'btn_captcha'), 'callback_data' => "adm:captcha:{$targetChatId}"];
+            $buttons[] = ['text' => '⚠️ ' . $this->i18n->get($lang, 'btn_warnings'), 'callback_data' => "adm:warns:{$targetChatId}"];
+        } elseif ($sectionKey === 'auto') {
+            $buttons[] = ['text' => '🤖 ' . $this->i18n->get($lang, 'btn_auto_interact_rules'), 'callback_data' => "adm:ai:{$targetChatId}"];
+        }
+
+        $keyboard = InputValidator::layoutButtons($buttons);
+        $keyboard[] = [
+            ['text' => '🔙 ' . $this->i18n->get($lang, 'btn_back'), 'callback_data' => "adm:main:{$targetChatId}"],
+        ];
+
+        $text = $this->i18n->get($lang, 'admin_section_hint', [
+            'icon' => $section['icon'],
+            'section' => $this->i18n->get($lang, $section['title_key']),
+            'chat' => $title,
+            'chat_id' => $targetChatId,
+        ]);
 
         $this->renderOrEdit($displayChatId, $editMessageId, $text, $keyboard);
     }
@@ -184,15 +418,13 @@ final class AdminPanelHandler
         $admins = $adminsRes['result'] ?? [];
 
         $lines = [
-            "🔇 <b>Administrator Timed Message Restriction</b>",
-            "Prevent any administrator from sending messages for X hours or X days.\n",
-            "<b>Currently Restricted Admins (" . count($restricted) . "):</b>",
+            $this->i18n->get($lang, 'adm_rest_title', ['count' => count($restricted)]),
         ];
         foreach ($restricted as $r) {
             $name = InputValidator::escapeHtml((string) ($r['first_name'] ?: $r['user_id']));
-            $lines[] = "• {$name} (<code>{$r['user_id']}</code>) — until <code>{$r['expires_at']}</code>";
+            $lines[] = "• {$name} (<code>{$r['user_id']}</code>) — <code>{$r['expires_at']}</code>";
         }
-        $lines[] = "\n<i>Commands:</i> <code>/adminmute @user 6h</code>, <code>/adminmute @user 3d</code>, <code>/adminunmute @user</code>";
+        $lines[] = "\n" . $this->i18n->get($lang, 'adm_rest_cmd_hint');
 
         $keyboard = [];
         foreach (array_slice($admins, 0, 8) as $adm) {
@@ -205,18 +437,20 @@ final class AdminPanelHandler
             $isRest = $this->adminRestrict->isAdminMessageRestricted($targetChatId, $uid);
             if ($isRest) {
                 $keyboard[] = [
-                    ['text' => "🔊 Unrestrict {$name}", 'callback_data' => "adm:arex:{$targetChatId}:{$uid}:0"],
+                    ['text' => $this->i18n->get($lang, 'btn_unrestrict_admin', ['name' => $name]), 'callback_data' => "adm:arex:{$targetChatId}:{$uid}:0"],
                 ];
             } else {
-                $keyboard[] = [
-                    ['text' => "🔇 {$name} 2h", 'callback_data' => "adm:arex:{$targetChatId}:{$uid}:7200"],
-                    ['text' => "🔇 {$name} 1d", 'callback_data' => "adm:arex:{$targetChatId}:{$uid}:86400"],
-                    ['text' => "🔇 {$name} 7d", 'callback_data' => "adm:arex:{$targetChatId}:{$uid}:604800"],
-                ];
+                foreach (InputValidator::layoutRow([
+                    ['text' => $this->i18n->get($lang, 'btn_mute_admin_2h', ['name' => $name]), 'callback_data' => "adm:arex:{$targetChatId}:{$uid}:7200"],
+                    ['text' => $this->i18n->get($lang, 'btn_mute_admin_1d', ['name' => $name]), 'callback_data' => "adm:arex:{$targetChatId}:{$uid}:86400"],
+                    ['text' => $this->i18n->get($lang, 'btn_mute_admin_7d', ['name' => $name]), 'callback_data' => "adm:arex:{$targetChatId}:{$uid}:604800"],
+                ]) as $r) {
+                    $keyboard[] = $r;
+                }
             }
         }
 
-        $keyboard[] = [['text' => '🔙 ' . $this->i18n->get($lang, 'btn_back'), 'callback_data' => "adm:main:{$targetChatId}"]];
+        $keyboard[] = [['text' => '🔙 ' . $this->i18n->get($lang, 'btn_back'), 'callback_data' => "adm:sec:{$targetChatId}:admins"]];
         $this->renderOrEdit($displayChatId, $editMessageId, implode("\n", $lines), $keyboard);
     }
 
@@ -227,27 +461,28 @@ final class AdminPanelHandler
         $registered = $this->adminRestrict->listRegisteredAdmins($targetChatId);
 
         $lines = [
-            "👮 <b>Mandatory Admin Registration & Assignment</b>",
-            "• Mandatory Registration: <b>" . ($regRequired ? 'ON' : 'OFF') . "</b>",
-            "• Registered Admins: <b>" . count($registered) . "</b>\n",
+            $this->i18n->get($lang, 'adm_reg_title', [
+                'status' => $this->i18n->get($lang, $regRequired ? 'status_on' : 'status_off'),
+                'count' => count($registered),
+            ]),
         ];
         foreach (array_slice($registered, 0, 12) as $r) {
             $name = InputValidator::escapeHtml((string) ($r['first_name'] ?: $r['user_id']));
             $lines[] = "• {$name} (<code>{$r['user_id']}</code>) — <b>{$r['role_label']}</b>";
         }
-        $lines[] = "\n<i>Commands:</i> <code>/assignadmin @user</code>, <code>/revokeadmin @user</code>";
+        $lines[] = "\n" . $this->i18n->get($lang, 'adm_reg_cmd_hint');
 
         $keyboard = [
-            [['text' => ($regRequired ? '✅ ' : '❌ ') . 'Mandatory Registration Gate', 'callback_data' => "adm:regtog:{$targetChatId}"]],
+            [['text' => ($regRequired ? '✅ ' : '❌ ') . $this->i18n->get($lang, 'btn_reg_gate'), 'callback_data' => "adm:regtog:{$targetChatId}"]],
         ];
         foreach (array_slice($registered, 0, 6) as $r) {
             $uid = (int) $r['user_id'];
             $name = mb_substr((string) ($r['first_name'] ?: $uid), 0, 18, 'UTF-8');
             $keyboard[] = [
-                ['text' => "❌ Revoke {$name}", 'callback_data' => "adm:regrev:{$targetChatId}:{$uid}"],
+                ['text' => $this->i18n->get($lang, 'btn_revoke_admin', ['name' => $name]), 'callback_data' => "adm:regrev:{$targetChatId}:{$uid}"],
             ];
         }
-        $keyboard[] = [['text' => '🔙 ' . $this->i18n->get($lang, 'btn_back'), 'callback_data' => "adm:main:{$targetChatId}"]];
+        $keyboard[] = [['text' => '🔙 ' . $this->i18n->get($lang, 'btn_back'), 'callback_data' => "adm:sec:{$targetChatId}:admins"]];
 
         $this->renderOrEdit($displayChatId, $editMessageId, implode("\n", $lines), $keyboard);
     }
@@ -264,11 +499,7 @@ final class AdminPanelHandler
             [$targetChatId]
         );
 
-        $lines = [
-            "🚫 <b>Block & Unblock Control Center</b>",
-            "Active Bans & Mutes in this chat: <b>" . count($blocked) . "</b>\n",
-            "<i>Commands:</i> <code>/block @user</code>, <code>/unblock @user</code>, <code>/ban</code>, <code>/unban</code>, <code>/mute</code>, <code>/unmute</code>",
-        ];
+        $text = $this->i18n->get($lang, 'blk_title', ['count' => count($blocked)]);
 
         $keyboard = [];
         foreach ($blocked as $row) {
@@ -277,23 +508,23 @@ final class AdminPanelHandler
             $type = (string) $row['action_type'];
             $cbAction = in_array($type, ['ban', 'tban'], true) ? 'unban' : 'unmute';
             $keyboard[] = [
-                ['text' => "🔓 Unblock {$name} ({$type})", 'callback_data' => "adm:uact:{$targetChatId}:{$cbAction}:{$uid}"],
+                ['text' => $this->i18n->get($lang, 'btn_unblock_item', ['name' => $name]), 'callback_data' => "adm:uact:{$targetChatId}:{$cbAction}:{$uid}"],
             ];
         }
-        $keyboard[] = [['text' => '🔙 ' . $this->i18n->get($lang, 'btn_back'), 'callback_data' => "adm:main:{$targetChatId}"]];
+        $keyboard[] = [['text' => '🔙 ' . $this->i18n->get($lang, 'btn_back'), 'callback_data' => "adm:sec:{$targetChatId}:admins"]];
 
-        $this->renderOrEdit($displayChatId, $editMessageId, implode("\n", $lines), $keyboard);
+        $this->renderOrEdit($displayChatId, $editMessageId, $text, $keyboard);
     }
 
-    public function showManagedChatSelector(int $displayChatId, int $userId, ?int $editMessageId = null): void
-    {
-        $lang = $this->settings->getChatLanguage($userId);
+    public function showManagedChatSelector(
+        int $displayChatId,
+        int $userId,
+        ?int $editMessageId = null,
+        bool $fromPhoto = false
+    ): void {
+        $lang = $this->settings->getChatLanguage($displayChatId);
+        $isBotAdmin = $this->permissions->isSudo($userId);
         $chats = $this->permissions->getManagedChatsForUser($userId);
-
-        if ($chats === []) {
-            $this->renderOrEdit($displayChatId, $editMessageId, $this->i18n->get($lang, 'admin_no_chats'), []);
-            return;
-        }
 
         $keyboard = [];
         foreach (array_slice($chats, 0, 12) as $ch) {
@@ -303,9 +534,191 @@ final class AdminPanelHandler
                 ['text' => $label, 'callback_data' => 'adm:main:' . $ch['chat_id']],
             ];
         }
-        $keyboard[] = [['text' => '✖️ ' . $this->i18n->get($lang, 'btn_close'), 'callback_data' => 'adm:close']];
 
-        $this->renderOrEdit($displayChatId, $editMessageId, $this->i18n->get($lang, 'admin_select_chat'), $keyboard);
+        if ($isBotAdmin) {
+            $keyboard[] = [
+                ['text' => '⚙️ ' . $this->i18n->get($lang, 'sec_bot_settings'), 'callback_data' => 'botcfg:menu'],
+            ];
+        }
+
+        $backTarget = $isBotAdmin ? 'usr:start' : "usr:panel:{$displayChatId}";
+        foreach (InputValidator::layoutRow([
+            ['text' => '🔙 ' . $this->i18n->get($lang, 'btn_back'), 'callback_data' => $backTarget],
+            ['text' => '✖️ ' . $this->i18n->get($lang, 'btn_close'), 'callback_data' => 'adm:close'],
+        ]) as $r) {
+            $keyboard[] = $r;
+        }
+
+        $text = $chats === []
+            ? $this->i18n->get($lang, 'admin_no_chats')
+            : $this->i18n->get($lang, 'admin_select_chat');
+
+        $this->renderOrEdit($displayChatId, $editMessageId, $text, $keyboard, $fromPhoto);
+    }
+
+    /**
+     * Global Bot Settings Panel — strictly reserved for Bot Administrator (isSudo).
+     */
+    public function renderBotSettingsMenu(int $displayChatId, int $userId, int $editMessageId, bool $fromPhoto = false): void
+    {
+        $lang = $this->settings->getChatLanguage($displayChatId);
+        if (!$this->permissions->isSudo($userId)) {
+            $this->renderOrEdit($displayChatId, $editMessageId, $this->i18n->get($lang, 'err_bot_admin_only'), [
+                [['text' => '🔙 ' . $this->i18n->get($lang, 'btn_back'), 'callback_data' => 'usr:start']],
+            ], $fromPhoto);
+            return;
+        }
+
+        $botName = $this->settings->getBotDisplayName($lang, $this->i18n);
+        $defaultLangCode = $this->settings->getBotDefaultLanguage();
+        $defaultLangLabel = Translator::LANGUAGES[$defaultLangCode]['flag'] . ' ' . $this->i18n->localizedLanguageName($lang, $defaultLangCode);
+        $iconEnabled = $this->settings->isBotIconEnabled();
+        $iconState = $this->i18n->get($lang, $iconEnabled ? 'status_on' : 'status_off');
+
+        $text = $this->i18n->get($lang, 'bot_settings_title', [
+            'bot_name' => InputValidator::escapeHtml($botName),
+            'default_lang' => $defaultLangLabel,
+            'icon_status' => $iconState,
+        ]);
+
+        $keyboard = array_merge(
+            InputValidator::layoutButtons([
+                ['text' => '✏️ ' . $this->i18n->get($lang, 'btn_bot_name'), 'callback_data' => 'botcfg:name'],
+                ['text' => '🌐 ' . $this->i18n->get($lang, 'btn_bot_default_lang'), 'callback_data' => 'botcfg:lang'],
+                ['text' => '🖼️ ' . $this->i18n->get($lang, 'btn_bot_icon'), 'callback_data' => 'botcfg:icon'],
+                ['text' => '🔄 ' . $this->i18n->get($lang, 'btn_sync_bot_icon'), 'callback_data' => 'botcfg:syncicon'],
+                ['text' => ($iconEnabled ? '✅ ' : '❌ ') . $this->i18n->get($lang, 'btn_toggle_bot_icon', ['state' => $iconState]), 'callback_data' => 'botcfg:togicon'],
+            ]),
+            InputValidator::layoutRow([
+                ['text' => '🔙 ' . $this->i18n->get($lang, 'btn_back'), 'callback_data' => 'adm:select_chat'],
+                ['text' => '✖️ ' . $this->i18n->get($lang, 'btn_close'), 'callback_data' => 'adm:close'],
+            ])
+        );
+
+        $this->renderOrEdit($displayChatId, $editMessageId, $text, $keyboard, $fromPhoto);
+    }
+
+    public function renderBotDefaultLangMenu(int $displayChatId, int $userId, int $editMessageId): void
+    {
+        $lang = $this->settings->getChatLanguage($displayChatId);
+        if (!$this->permissions->isSudo($userId)) {
+            $this->renderOrEdit($displayChatId, $editMessageId, $this->i18n->get($lang, 'err_bot_admin_only'), [
+                [['text' => '🔙 ' . $this->i18n->get($lang, 'btn_back'), 'callback_data' => 'usr:start']],
+            ]);
+            return;
+        }
+
+        $currentDefault = $this->settings->getBotDefaultLanguage();
+        $buttons = [];
+        foreach (Translator::LANGUAGES as $code => $meta) {
+            $check = $code === $currentDefault ? '✅ ' : '';
+            $buttons[] = [
+                'text' => $check . $meta['flag'] . ' ' . $this->i18n->localizedLanguageName($lang, $code),
+                'callback_data' => "botcfg:setlang:{$code}",
+            ];
+        }
+        $keyboard = InputValidator::layoutButtons($buttons);
+        $keyboard[] = [['text' => '🔙 ' . $this->i18n->get($lang, 'btn_back'), 'callback_data' => 'botcfg:menu']];
+
+        $defaultLabel = Translator::LANGUAGES[$currentDefault]['flag'] . ' ' . $this->i18n->localizedLanguageName($lang, $currentDefault);
+        $text = $this->i18n->get($lang, 'bot_default_lang_title', ['default_lang' => $defaultLabel]);
+        $this->renderOrEdit($displayChatId, $editMessageId, $text, $keyboard);
+    }
+
+    /**
+     * Renders the non-admin User Control Panel ("My Control Panel").
+     *
+     * @param array<string, mixed> $from
+     */
+    public function renderUserControlPanel(
+        int $displayChatId,
+        int $userId,
+        array $from = [],
+        ?int $editMessageId = null,
+        bool $fromPhoto = false
+    ): void {
+        $lang = $this->settings->getChatLanguage($displayChatId);
+        $managed = $this->permissions->getManagedChatsForUser($userId);
+
+        if (!empty($from['username'])) {
+            $userDisplay = '@' . InputValidator::escapeHtml(ltrim((string) $from['username'], '@'));
+        } else {
+            $fullName = trim(((string) ($from['first_name'] ?? '')) . ' ' . ((string) ($from['last_name'] ?? '')));
+            $userDisplay = InputValidator::userMention($userId, $fullName !== '' ? $fullName : (string) $userId);
+        }
+
+        $langLabel = Translator::LANGUAGES[$lang]['flag'] . ' ' . $this->i18n->localizedLanguageName($lang, $lang);
+        $text = $this->i18n->get($lang, 'user_panel_header', [
+            'user' => $userDisplay,
+            'user_id' => $userId,
+            'lang' => $langLabel,
+            'chats_count' => count($managed),
+        ]);
+
+        $keyboard = array_merge(
+            InputValidator::layoutButtons([
+                ['text' => '👥 ' . $this->i18n->get($lang, 'btn_my_groups_channels'), 'callback_data' => 'usr:chats'],
+                ['text' => '🌐 ' . $this->i18n->get($lang, 'btn_language'), 'callback_data' => "usr:lang:{$displayChatId}"],
+                ['text' => '📖 ' . $this->i18n->get($lang, 'btn_help'), 'callback_data' => 'help:main'],
+                ['text' => '🗑️ ' . $this->i18n->get($lang, 'btn_erase_my_cache'), 'callback_data' => 'usr:forget'],
+            ]),
+            InputValidator::layoutRow([
+                ['text' => '🔙 ' . $this->i18n->get($lang, 'btn_back'), 'callback_data' => 'usr:start'],
+                ['text' => '✖️ ' . $this->i18n->get($lang, 'btn_close'), 'callback_data' => 'adm:close'],
+            ])
+        );
+
+        $this->renderOrEdit($displayChatId, $editMessageId, $text, $keyboard, $fromPhoto);
+    }
+
+    public function renderUserManagedChats(int $displayChatId, int $userId, int $editMessageId, bool $fromPhoto = false): void
+    {
+        $lang = $this->settings->getChatLanguage($displayChatId);
+        $chats = $this->permissions->getManagedChatsForUser($userId);
+
+        $keyboard = [];
+        foreach (array_slice($chats, 0, 12) as $ch) {
+            $icon = ($ch['type'] ?? '') === 'channel' ? '📡' : '👥';
+            $label = $icon . ' ' . mb_substr((string) ($ch['title'] ?: $ch['chat_id']), 0, 32, 'UTF-8');
+            $keyboard[] = [['text' => $label, 'callback_data' => 'adm:main:' . $ch['chat_id']]];
+        }
+        $keyboard[] = [
+            ['text' => '🔙 ' . $this->i18n->get($lang, 'btn_back'), 'callback_data' => "usr:panel:{$displayChatId}"],
+        ];
+
+        $text = $chats === []
+            ? $this->i18n->get($lang, 'user_no_managed_chats')
+            : $this->i18n->get($lang, 'user_select_chat');
+
+        $this->renderOrEdit($displayChatId, $editMessageId, $text, $keyboard, $fromPhoto);
+    }
+
+    public function renderUserLanguageMenu(int $displayChatId, int $targetChatId, int $editMessageId, bool $fromPhoto = false): void
+    {
+        $currentLang = $this->settings->getChatLanguage($targetChatId);
+        $buttons = [];
+
+        foreach (Translator::LANGUAGES as $code => $meta) {
+            $check = $code === $currentLang ? '✅ ' : '';
+            $buttons[] = [
+                'text' => $check . $meta['flag'] . ' ' . $this->i18n->localizedLanguageName($currentLang, $code),
+                'callback_data' => "usr:setlang:{$targetChatId}:{$code}",
+            ];
+        }
+        $keyboard = InputValidator::layoutButtons($buttons);
+        $keyboard[] = [['text' => '🔙 ' . $this->i18n->get($currentLang, 'btn_back'), 'callback_data' => 'usr:start']];
+
+        $text = $this->i18n->get($currentLang, 'admin_choose_language', [
+            'langs' => count(Translator::LANGUAGES),
+        ]);
+
+        if ($fromPhoto && $editMessageId > 0) {
+            $res = $this->api->editMessageCaption($displayChatId, $editMessageId, $text, $keyboard);
+            if (!empty($res['ok'])) {
+                return;
+            }
+        }
+        $this->renderOrEdit($displayChatId, $editMessageId, $text, $keyboard, $fromPhoto);
     }
 
     public function renderCategoryIndex(int $displayChatId, int $targetChatId, int $page, int $editMessageId): void
@@ -319,8 +732,7 @@ final class AdminPanelHandler
         $slice = array_slice($keys, $page * $perPage, $perPage);
 
         $cfg = $this->settings->getSettings($targetChatId);
-        $keyboard = [];
-        $row = [];
+        $buttons = [];
 
         foreach ($slice as $catKey) {
             $cat = $all[$catKey];
@@ -333,15 +745,9 @@ final class AdminPanelHandler
             }
             $catIdx = FeatureRegistry::categoryIndex($catKey);
             $label = $cat['icon'] . ' ' . $this->i18n->get($lang, $cat['title_key']) . " ({$enabledInCat}/{$totalInCat})";
-            $row[] = ['text' => $label, 'callback_data' => "adm:cat:{$targetChatId}:{$catIdx}:0"];
-            if (count($row) === 2) {
-                $keyboard[] = $row;
-                $row = [];
-            }
+            $buttons[] = ['text' => $label, 'callback_data' => "adm:cat:{$targetChatId}:{$catIdx}:0"];
         }
-        if ($row !== []) {
-            $keyboard[] = $row;
-        }
+        $keyboard = InputValidator::layoutButtons($buttons);
 
         $nav = [];
         if ($page > 0) {
@@ -381,28 +787,23 @@ final class AdminPanelHandler
         $slice = array_slice($keys, $page * $perPage, $perPage);
 
         $cfg = $this->settings->getSettings($targetChatId);
-        $keyboard = [];
-        $row = [];
+        $buttons = [];
 
         foreach ($slice as $fk) {
             $on = !empty($cfg['features'][$fk]);
             $icon = $on ? '✅' : '❌';
-            $niceName = ucwords(str_replace('_', ' ', $fk));
+            $niceName = $this->i18n->featureLabel($lang, $fk);
             $featIdx = FeatureRegistry::featureIndex($catKey, $fk);
-            $row[] = ['text' => "{$icon} {$niceName}", 'callback_data' => "adm:tog:{$targetChatId}:{$catIdx}:{$page}:{$featIdx}"];
-            if (count($row) === 2) {
-                $keyboard[] = $row;
-                $row = [];
-            }
+            $buttons[] = ['text' => "{$icon} {$niceName}", 'callback_data' => "adm:tog:{$targetChatId}:{$catIdx}:{$page}:{$featIdx}"];
         }
-        if ($row !== []) {
-            $keyboard[] = $row;
-        }
+        $keyboard = InputValidator::layoutButtons($buttons);
 
-        $keyboard[] = [
+        foreach (InputValidator::layoutRow([
             ['text' => '✅ ' . $this->i18n->get($lang, 'btn_enable_all'), 'callback_data' => "adm:catall:{$targetChatId}:{$catIdx}:1:{$page}"],
             ['text' => '❌ ' . $this->i18n->get($lang, 'btn_disable_all'), 'callback_data' => "adm:catall:{$targetChatId}:{$catIdx}:0:{$page}"],
-        ];
+        ]) as $r) {
+            $keyboard[] = $r;
+        }
 
         $nav = [];
         if ($page > 0) {
@@ -424,23 +825,21 @@ final class AdminPanelHandler
     public function renderLanguageMenu(int $displayChatId, int $targetChatId, int $editMessageId): void
     {
         $currentLang = $this->settings->getChatLanguage($targetChatId);
-        $keyboard = [];
-        $row = [];
+        $buttons = [];
 
         foreach (Translator::LANGUAGES as $code => $meta) {
             $check = $code === $currentLang ? '✅ ' : '';
-            $row[] = ['text' => $check . $meta['flag'] . ' ' . $meta['name'], 'callback_data' => "adm:setlang:{$targetChatId}:{$code}"];
-            if (count($row) === 2) {
-                $keyboard[] = $row;
-                $row = [];
-            }
+            $buttons[] = [
+                'text' => $check . $meta['flag'] . ' ' . $this->i18n->localizedLanguageName($currentLang, $code),
+                'callback_data' => "adm:setlang:{$targetChatId}:{$code}",
+            ];
         }
-        if ($row !== []) {
-            $keyboard[] = $row;
-        }
+        $keyboard = InputValidator::layoutButtons($buttons);
         $keyboard[] = [['text' => '🔙 ' . $this->i18n->get($currentLang, 'btn_back'), 'callback_data' => "adm:main:{$targetChatId}"]];
 
-        $text = $this->i18n->get($currentLang, 'admin_choose_language');
+        $text = $this->i18n->get($currentLang, 'admin_choose_language', [
+            'langs' => count(Translator::LANGUAGES),
+        ]);
         $this->renderOrEdit($displayChatId, $editMessageId, $text, $keyboard);
     }
 
@@ -453,30 +852,30 @@ final class AdminPanelHandler
         $timeout = (int) ($cfg['captcha_timeout_sec'] ?? 120);
 
         $modes = ['button', 'math', 'emoji', 'rules', 'quiz', 'join_request'];
-        $modeRow1 = [];
-        $modeRow2 = [];
-        foreach ($modes as $idx => $m) {
-            $btn = ['text' => ($mode === $m ? '✅ ' : '') . ucfirst(str_replace('_', ' ', $m)), 'callback_data' => "adm:capmode:{$targetChatId}:{$m}"];
-            if ($idx < 3) {
-                $modeRow1[] = $btn;
-            } else {
-                $modeRow2[] = $btn;
-            }
+        $modeButtons = [];
+        foreach ($modes as $m) {
+            $modeButtons[] = [
+                'text' => ($mode === $m ? '✅ ' : '') . $this->i18n->get($lang, 'cap_mode_' . $m),
+                'callback_data' => "adm:capmode:{$targetChatId}:{$m}",
+            ];
         }
 
-        $keyboard = [
-            [['text' => ($enabled ? '✅ ' : '❌ ') . 'CAPTCHA Gate', 'callback_data' => "adm:captog:{$targetChatId}"]],
-            $modeRow1,
-            $modeRow2,
-            [
-                ['text' => ($timeout === 60 ? '✅ ' : '') . '60s', 'callback_data' => "adm:captime:{$targetChatId}:60"],
-                ['text' => ($timeout === 120 ? '✅ ' : '') . '120s', 'callback_data' => "adm:captime:{$targetChatId}:120"],
-                ['text' => ($timeout === 300 ? '✅ ' : '') . '300s', 'callback_data' => "adm:captime:{$targetChatId}:300"],
-            ],
-            [['text' => '🔙 ' . $this->i18n->get($lang, 'btn_back'), 'callback_data' => "adm:main:{$targetChatId}"]],
-        ];
+        $keyboard = array_merge(
+            [[['text' => ($enabled ? '✅ ' : '❌ ') . $this->i18n->get($lang, 'btn_captcha'), 'callback_data' => "adm:captog:{$targetChatId}"]]],
+            InputValidator::layoutButtons($modeButtons),
+            InputValidator::layoutRow([
+                ['text' => ($timeout === 60 ? '✅ ' : '') . $this->i18n->get($lang, 'cap_sec_fmt', ['sec' => 60]), 'callback_data' => "adm:captime:{$targetChatId}:60"],
+                ['text' => ($timeout === 120 ? '✅ ' : '') . $this->i18n->get($lang, 'cap_sec_fmt', ['sec' => 120]), 'callback_data' => "adm:captime:{$targetChatId}:120"],
+                ['text' => ($timeout === 300 ? '✅ ' : '') . $this->i18n->get($lang, 'cap_sec_fmt', ['sec' => 300]), 'callback_data' => "adm:captime:{$targetChatId}:300"],
+            ]),
+            [[['text' => '🔙 ' . $this->i18n->get($lang, 'btn_back'), 'callback_data' => "adm:main:{$targetChatId}"]]]
+        );
 
-        $text = "🧩 <b>CAPTCHA Verification</b>\n• Status: <b>" . ($enabled ? 'ON' : 'OFF') . "</b>\n• Mode: <b>{$mode}</b>\n• Timeout: <b>{$timeout}s</b>";
+        $text = $this->i18n->get($lang, 'cap_title', [
+            'status' => $this->i18n->get($lang, $enabled ? 'status_on' : 'status_off'),
+            'mode' => $this->i18n->get($lang, 'cap_mode_' . $mode),
+            'sec' => $timeout,
+        ]);
         $this->renderOrEdit($displayChatId, $editMessageId, $text, $keyboard);
     }
 
@@ -487,26 +886,27 @@ final class AdminPanelHandler
         $limit = (int) ($cfg['warn_limit'] ?? 3);
         $mode = (string) ($cfg['warn_mode'] ?? 'mute');
 
-        $keyboard = [
-            [
-                ['text' => ($limit === 2 ? '✅ ' : '') . '2 Warns', 'callback_data' => "adm:warnlim:{$targetChatId}:2"],
-                ['text' => ($limit === 3 ? '✅ ' : '') . '3 Warns', 'callback_data' => "adm:warnlim:{$targetChatId}:3"],
-                ['text' => ($limit === 5 ? '✅ ' : '') . '5 Warns', 'callback_data' => "adm:warnlim:{$targetChatId}:5"],
-            ],
-            [
-                ['text' => ($mode === 'mute' ? '✅ ' : '') . 'Mute', 'callback_data' => "adm:warnmode:{$targetChatId}:mute"],
-                ['text' => ($mode === 'tmute' ? '✅ ' : '') . 'TempMute', 'callback_data' => "adm:warnmode:{$targetChatId}:tmute"],
-                ['text' => ($mode === 'kick' ? '✅ ' : '') . 'Kick', 'callback_data' => "adm:warnmode:{$targetChatId}:kick"],
-            ],
-            [
-                ['text' => ($mode === 'ban' ? '✅ ' : '') . 'Ban', 'callback_data' => "adm:warnmode:{$targetChatId}:ban"],
-                ['text' => ($mode === 'tban' ? '✅ ' : '') . 'TempBan', 'callback_data' => "adm:warnmode:{$targetChatId}:tban"],
-                ['text' => ($mode === 'softban' ? '✅ ' : '') . 'Softban', 'callback_data' => "adm:warnmode:{$targetChatId}:softban"],
-            ],
-            [['text' => '🔙 ' . $this->i18n->get($lang, 'btn_back'), 'callback_data' => "adm:main:{$targetChatId}"]],
-        ];
+        $keyboard = array_merge(
+            InputValidator::layoutRow([
+                ['text' => ($limit === 2 ? '✅ ' : '') . $this->i18n->get($lang, 'warn_limit_fmt', ['n' => 2]), 'callback_data' => "adm:warnlim:{$targetChatId}:2"],
+                ['text' => ($limit === 3 ? '✅ ' : '') . $this->i18n->get($lang, 'warn_limit_fmt', ['n' => 3]), 'callback_data' => "adm:warnlim:{$targetChatId}:3"],
+                ['text' => ($limit === 5 ? '✅ ' : '') . $this->i18n->get($lang, 'warn_limit_fmt', ['n' => 5]), 'callback_data' => "adm:warnlim:{$targetChatId}:5"],
+            ]),
+            InputValidator::layoutButtons([
+                ['text' => ($mode === 'mute' ? '✅ ' : '') . $this->i18n->get($lang, 'warn_mode_mute'), 'callback_data' => "adm:warnmode:{$targetChatId}:mute"],
+                ['text' => ($mode === 'tmute' ? '✅ ' : '') . $this->i18n->get($lang, 'warn_mode_tmute'), 'callback_data' => "adm:warnmode:{$targetChatId}:tmute"],
+                ['text' => ($mode === 'kick' ? '✅ ' : '') . $this->i18n->get($lang, 'warn_mode_kick'), 'callback_data' => "adm:warnmode:{$targetChatId}:kick"],
+                ['text' => ($mode === 'ban' ? '✅ ' : '') . $this->i18n->get($lang, 'warn_mode_ban'), 'callback_data' => "adm:warnmode:{$targetChatId}:ban"],
+                ['text' => ($mode === 'tban' ? '✅ ' : '') . $this->i18n->get($lang, 'warn_mode_tban'), 'callback_data' => "adm:warnmode:{$targetChatId}:tban"],
+                ['text' => ($mode === 'softban' ? '✅ ' : '') . $this->i18n->get($lang, 'warn_mode_softban'), 'callback_data' => "adm:warnmode:{$targetChatId}:softban"],
+            ]),
+            [[['text' => '🔙 ' . $this->i18n->get($lang, 'btn_back'), 'callback_data' => "adm:main:{$targetChatId}"]]]
+        );
 
-        $text = "⚠️ <b>Warning System</b>\n• Limit: <b>{$limit}</b>\n• Action: <b>{$mode}</b>";
+        $text = $this->i18n->get($lang, 'warn_title', [
+            'limit' => $limit,
+            'mode' => $this->i18n->get($lang, 'warn_mode_' . $mode),
+        ]);
         $this->renderOrEdit($displayChatId, $editMessageId, $text, $keyboard);
     }
 
@@ -514,45 +914,96 @@ final class AdminPanelHandler
     {
         $lang = $this->settings->getChatLanguage($targetChatId);
         $guard = $this->channelGuard->getOrCreateGuard($targetChatId);
+        $chat = Connection::fetchOne('SELECT title FROM chats WHERE chat_id = ?', [$targetChatId]);
+        $title = InputValidator::escapeHtml((string) ($chat['title'] ?? (string) $targetChatId));
 
-        $flags = [
-            'anti_duplicate_media' => 'Anti-Duplicate Media',
-            'anti_external_forward' => 'Anti-External Forward',
-            'auto_footer_enabled' => 'Auto Footer',
-            'anti_unauthorized_edit' => 'Edit Alert Guard',
-            'auto_sign_author' => 'Author Signature',
-            'protected_content' => 'Protected Content',
+        $cols = [
+            'anti_admin_deletion',
+            'anti_unauth_promote',
+            'anti_admin_nuke',
+            'anti_duplicate_media',
+            'anti_external_forward',
+            'auto_footer_enabled',
+            'anti_unauthorized_edit',
+            'auto_sign_author',
+            'protected_content',
         ];
 
-        $keyboard = [];
-        $row = [];
-        foreach ($flags as $col => $label) {
+        $buttons = [];
+        foreach ($cols as $col) {
             $on = !empty($guard[$col]);
-            $row[] = ['text' => ($on ? '✅ ' : '❌ ') . $label, 'callback_data' => "adm:chntog:{$targetChatId}:{$col}"];
-            if (count($row) === 2) {
-                $keyboard[] = $row;
-                $row = [];
-            }
+            $label = $this->i18n->get($lang, 'chn_flag_' . $col);
+            $buttons[] = ['text' => ($on ? '✅ ' : '❌ ') . $label, 'callback_data' => "adm:chntog:{$targetChatId}:{$col}"];
         }
-        if ($row !== []) {
-            $keyboard[] = $row;
-        }
+        $buttons[] = ['text' => '🤖 ' . $this->i18n->get($lang, 'btn_auto_interact_rules'), 'callback_data' => "adm:ai:{$targetChatId}"];
+        $buttons[] = ['text' => '📋 ' . $this->i18n->get($lang, 'btn_more_channel_features'), 'callback_data' => "adm:cat:{$targetChatId}:7:0"];
+
+        $keyboard = InputValidator::layoutButtons($buttons);
         $keyboard[] = [
-            ['text' => '📋 ' . $this->i18n->get($lang, 'btn_more_channel_features'), 'callback_data' => "adm:cat:{$targetChatId}:7:0"],
             ['text' => '🔙 ' . $this->i18n->get($lang, 'btn_back'), 'callback_data' => "adm:main:{$targetChatId}"],
         ];
 
-        $text = "📡 <b>Channel & Linked-Chat Protection</b>\nChat ID: <code>{$targetChatId}</code>";
+        $text = $this->i18n->get($lang, 'chn_guard_title', [
+            'chat' => $title,
+            'chat_id' => $targetChatId,
+        ]);
         $this->renderOrEdit($displayChatId, $editMessageId, $text, $keyboard);
+    }
+
+    public function renderAutoInteractionMenu(int $displayChatId, int $targetChatId, int $editMessageId): void
+    {
+        $lang = $this->settings->getChatLanguage($targetChatId);
+        $rules = $this->autoInteraction !== null ? $this->autoInteraction->listRules($targetChatId) : [];
+
+        $lines = [$this->i18n->get($lang, 'ai_menu_title', ['count' => count($rules)])];
+        $keyboard = [
+            [['text' => $this->i18n->get($lang, 'btn_ai_add_users'), 'callback_data' => "adm:aiadd:{$targetChatId}:users"]],
+            [['text' => $this->i18n->get($lang, 'btn_ai_add_admins'), 'callback_data' => "adm:aiadd:{$targetChatId}:admins"]],
+            [['text' => $this->i18n->get($lang, 'btn_ai_add_all'), 'callback_data' => "adm:aiadd:{$targetChatId}:all"]],
+        ];
+
+        if ($rules === []) {
+            $lines[] = '';
+            $lines[] = $this->i18n->get($lang, 'ai_empty');
+        } else {
+            $lines[] = '';
+            foreach (array_slice($rules, 0, 10) as $rule) {
+                $rid = (int) $rule['id'];
+                $target = (string) ($rule['target_sender'] ?? 'all');
+                $targetIcon = match ($target) {
+                    'users' => '👤',
+                    'admins' => '👮',
+                    default => '🌐',
+                };
+                $statusIcon = !empty($rule['is_active']) ? '✅' : '❌';
+                $trig = InputValidator::escapeHtml(mb_substr((string) $rule['trigger_pattern'], 0, 22, 'UTF-8'));
+                $replyPrev = InputValidator::escapeHtml(mb_substr((string) $rule['reply_text'], 0, 32, 'UTF-8'));
+                $targetText = $this->i18n->get($lang, 'ai_target_' . $target);
+                $lines[] = "{$statusIcon} {$targetIcon} <b>#{$rid}</b> (<i>{$targetText}</i>): <code>{$trig}</code> → {$replyPrev}";
+
+                foreach (InputValidator::layoutRow([
+                    ['text' => "{$statusIcon} {$targetIcon} #{$rid} " . mb_substr((string) $rule['trigger_pattern'], 0, 16, 'UTF-8'), 'callback_data' => "adm:aitog:{$targetChatId}:{$rid}"],
+                    ['text' => "🗑️ #{$rid}", 'callback_data' => "adm:aidel:{$targetChatId}:{$rid}"],
+                ]) as $r) {
+                    $keyboard[] = $r;
+                }
+            }
+        }
+
+        $keyboard[] = [
+            ['text' => '🔙 ' . $this->i18n->get($lang, 'btn_back'), 'callback_data' => "adm:sec:{$targetChatId}:auto"],
+        ];
+
+        $this->renderOrEdit($displayChatId, $editMessageId, implode("\n", $lines), $keyboard);
     }
 
     public function renderPresetsMenu(int $displayChatId, int $targetChatId, int $editMessageId): void
     {
         $lang = $this->settings->getChatLanguage($targetChatId);
         $keyboard = [
-            [['text' => '🛡️ Strict Fortress (Max Protection)', 'callback_data' => "adm:preset:{$targetChatId}:strict"]],
-            [['text' => '⚖️ Balanced Community (Recommended)', 'callback_data' => "adm:preset:{$targetChatId}:balanced"]],
-            [['text' => '🌿 Relaxed Open Chat (Scam & Malware Only)', 'callback_data' => "adm:preset:{$targetChatId}:relaxed"]],
+            [['text' => $this->i18n->get($lang, 'preset_strict_btn'), 'callback_data' => "adm:preset:{$targetChatId}:strict"]],
+            [['text' => $this->i18n->get($lang, 'preset_balanced_btn'), 'callback_data' => "adm:preset:{$targetChatId}:balanced"]],
+            [['text' => $this->i18n->get($lang, 'preset_relaxed_btn'), 'callback_data' => "adm:preset:{$targetChatId}:relaxed"]],
             [['text' => '🔙 ' . $this->i18n->get($lang, 'btn_back'), 'callback_data' => "adm:main:{$targetChatId}"]],
         ];
         $this->renderOrEdit($displayChatId, $editMessageId, $this->i18n->get($lang, 'admin_presets_desc'), $keyboard);
@@ -568,35 +1019,41 @@ final class AdminPanelHandler
 
         $logLines = [];
         foreach ($logs as $l) {
-            $logLines[] = "• <code>{$l['created_at']}</code> — <b>" . InputValidator::escapeHtml((string) $l['event_type']) . "</b> (by <code>{$l['actor_id']}</code>)";
+            $logLines[] = "• <code>{$l['created_at']}</code> — <b>" . InputValidator::escapeHtml((string) $l['event_type']) . "</b> (<code>{$l['actor_id']}</code>)";
         }
-        $logBlock = $logLines !== [] ? implode("\n", $logLines) : '• No recent events';
+        $logBlock = $logLines !== [] ? implode("\n", $logLines) : $this->i18n->get($lang, 'stats_no_events');
 
-        $text = "📊 <b>Group Analytics & Audit Log</b>\n"
-            . "• Tracked Members: <b>" . ($members['cnt'] ?? 0) . "</b>\n"
-            . "• Active Warnings: <b>" . ($warns['cnt'] ?? 0) . "</b>\n"
-            . "• Active Bans: <b>" . ($bans['cnt'] ?? 0) . "</b>\n\n"
-            . "<b>Recent Admin Events:</b>\n{$logBlock}";
+        $text = $this->i18n->get($lang, 'stats_title', [
+            'members' => (int) ($members['cnt'] ?? 0),
+            'warns' => (int) ($warns['cnt'] ?? 0),
+            'bans' => (int) ($bans['cnt'] ?? 0),
+            'events' => $logBlock,
+        ]);
 
-        $keyboard = [
-            [
+        $keyboard = array_merge(
+            InputValidator::layoutButtons([
                 ['text' => '⚡ ' . $this->i18n->get($lang, 'btn_presets'), 'callback_data' => "adm:presets:{$targetChatId}"],
                 ['text' => '🔄 ' . $this->i18n->get($lang, 'btn_switch_chat'), 'callback_data' => 'adm:select_chat'],
-            ],
-            [
+            ]),
+            InputValidator::layoutRow([
                 ['text' => '🔙 ' . $this->i18n->get($lang, 'btn_back'), 'callback_data' => "adm:main:{$targetChatId}"],
                 ['text' => '✖️ ' . $this->i18n->get($lang, 'btn_close'), 'callback_data' => 'adm:close'],
-            ],
-        ];
+            ])
+        );
         $this->renderOrEdit($displayChatId, $editMessageId, $text, $keyboard);
     }
 
     /**
      * @param list<list<array<string, mixed>>> $keyboard
      */
-    private function renderOrEdit(int $chatId, ?int $messageId, string $text, array $keyboard): void
+    private function renderOrEdit(int $chatId, ?int $messageId, string $text, array $keyboard, bool $fromPhoto = false): void
     {
         if ($messageId !== null && $messageId > 0) {
+            if ($fromPhoto) {
+                $this->api->deleteMessage($chatId, $messageId);
+                $this->api->sendMessage($chatId, $text, $keyboard !== [] ? $keyboard : null);
+                return;
+            }
             $res = $this->api->editMessageText($chatId, $messageId, $text, $keyboard);
             if (!empty($res['ok'])) {
                 return;

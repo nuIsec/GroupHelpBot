@@ -28,6 +28,9 @@ final class WelcomeService
      */
     public function sendWelcome(int $chatId, array $user, array $chat): void
     {
+        if (!empty($user['is_bot'])) {
+            return;
+        }
         if (!$this->settings->isFeatureEnabled($chatId, 'welcome_enabled')) {
             return;
         }
@@ -128,11 +131,12 @@ final class WelcomeService
     private function interpolate(string $template, int $chatId, array $user, array $chat): string
     {
         $userId = (int) ($user['id'] ?? 0);
-        $first = InputValidator::escapeHtml((string) ($user['first_name'] ?? 'Member'));
-        $last = InputValidator::escapeHtml((string) ($user['last_name'] ?? ''));
-        $fullname = trim($first . ' ' . $last);
-        $username = !empty($user['username']) ? '@' . InputValidator::escapeHtml((string) $user['username']) : $first;
-        $mention = InputValidator::userMention($userId, $fullname !== '' ? $fullname : 'Member');
+        $mentionAllowed = $this->settings->isFeatureEnabled($chatId, 'welcome_mention_user');
+        $first = $mentionAllowed ? InputValidator::escapeHtml((string) ($user['first_name'] ?? '')) : '';
+        $last = $mentionAllowed ? InputValidator::escapeHtml((string) ($user['last_name'] ?? '')) : '';
+        $fullname = $mentionAllowed ? trim($first . ' ' . $last) : '';
+        $username = ($mentionAllowed && !empty($user['username'])) ? '@' . InputValidator::escapeHtml((string) $user['username']) : $first;
+        $mention = $mentionAllowed && $fullname !== '' ? InputValidator::userMention($userId, $fullname) : '';
         $chatTitle = InputValidator::escapeHtml((string) ($chat['title'] ?? 'Group'));
 
         $countRes = $this->api->getChatMemberCount($chatId);

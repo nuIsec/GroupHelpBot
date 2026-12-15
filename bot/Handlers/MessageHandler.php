@@ -78,13 +78,42 @@ final class MessageHandler
 
         $chatId = $update->getChatId();
         $chatType = $update->getChatType();
-        if ($chatId !== 0) {
-            $this->settings->ensureChat($chatId, $chatType, $update->getChatTitle(), $msg['chat']['username'] ?? null);
+        $from = $update->getFromUser();
+        $preferredLang = null;
+        if ($chatType === 'private' && $from !== null) {
+            $preferredLang = $this->i18n->detectUserLanguage(
+                isset($from['language_code']) ? (string) $from['language_code'] : null,
+                $this->settings->getBotDefaultLanguage()
+            );
         }
 
-        $from = $update->getFromUser();
+        if ($chatId !== 0) {
+            $this->settings->ensureChat($chatId, $chatType, $update->getChatTitle(), $msg['chat']['username'] ?? null, $preferredLang);
+        }
+
         if ($from !== null) {
             $this->settings->ensureUser($from, $chatId);
+        }
+
+        // First thing when a user messages the bot in private chat: delete any blocked-command notice sent in groups/channels
+        if ($chatType === 'private' && !$update->isEdited && $from !== null) {
+            $userId = (int) ($from['id'] ?? 0);
+            if ($userId > 0) {
+                $notices = Connection::fetchAll(
+                    'SELECT chat_id, notice_message_id FROM pending_group_notices WHERE user_id = ?',
+                    [$userId]
+                );
+                foreach ($notices as $notice) {
+                    $this->api->deleteMessage((int) $notice['chat_id'], (int) $notice['notice_message_id']);
+                }
+                if ($notices !== []) {
+                    Connection::execute('DELETE FROM pending_group_notices WHERE user_id = ?', [$userId]);
+                }
+
+                if ($this->handlePendingAdminInput($chatId, $userId, $msg)) {
+                    return;
+                }
+            }
         }
 
         // Handle new_chat_members & left_chat_member events
@@ -101,12 +130,10 @@ final class MessageHandler
             $userId = $update->getUserId();
             $messageId = (int) ($msg['message_id'] ?? 0);
 
-            // Enforce timed administrator message restrictions (hours/days)
             if ($this->adminRestrict->enforceAdminMessageLock($chatId, $userId, $messageId)) {
                 return;
             }
 
-            // Check Federation ban if not exempt
             if (!$this->permissions->isWhitelistedOrExempt($chatId, $userId)) {
                 $fedBan = $this->federation->checkFedBanOnChat($chatId, $userId);
                 if ($fedBan !== null && $this->settings->isFeatureEnabled($chatId, 'fed_auto_enforce_msg')) {
@@ -115,34 +142,98 @@ final class MessageHandler
                     return;
                 }
 
-                // Force-subscribe gate
                 if ($this->channelGuard->enforceForceSubscribe($chatId, $userId, $messageId)) {
                     return;
                 }
             }
 
-            // Anti-edit bypass check + full protection/locks/flood/blacklist pipeline
             if ($this->protection->inspectMessage($update)) {
                 return;
             }
 
-            // @admin alert trigger
             $text = $update->getText();
             if ($text !== '' && preg_match('/(?:^|\s)@admins?\b/i', $text) && $this->settings->isFeatureEnabled($chatId, 'at_admin_mention_alert')) {
                 $this->notifyAdmins($chatId, $userId, $messageId, $text);
             }
         }
 
-        // Command dispatch (do not re-run commands on edits)
         if (!$update->isEdited && $this->commands->handle($update)) {
             return;
         }
 
-        // Filters, #notes, reputation, XP, AFK, and Automatic Interactions
         if (!$update->isEdited) {
             $this->automation->handleMessageAutomation($update);
             $this->autoInteraction->process($update);
         }
+    }
+
+    /**
+     * @param array<string, mixed> $msg
+     */
+    private function handlePendingAdminInput(int $chatId, int $userId, array $msg): bool
+    {
+        $conn = Connection::fetchOne('SELECT pending_input_action FROM admin_connections WHERE user_id = ?', [$userId]);
+        $pending = (string) ($conn['pending_input_action'] ?? '');
+        if ($pending === '') {
+            return false;
+        }
+
+        $text = trim((string) ($msg['text'] ?? ''));
+        if ($text !== '' && str_starts_with($text, '/')) {
+            Connection::execute('UPDATE admin_connections SET pending_input_action = NULL WHERE user_id = ?', [$userId]);
+            return false;
+        }
+
+        $lang = $this->settings->getChatLanguage($chatId);
+
+        if (str_starts_with($pending, 'ai_add:')) {
+            $parts = explode(':', $pending, 3);
+            $targetChatId = (int) ($parts[1] ?? 0);
+            $targetSender = (string) ($parts[2] ?? 'all');
+            if ($targetChatId !== 0 && $this->permissions->isChatAdmin($targetChatId, $userId) && $text !== '') {
+                $parsed = $this->autoInteraction->parseRulePayload($text);
+                if ($parsed === null) {
+                    $this->api->sendMessage($chatId, $this->i18n->get($lang, 'ai_bad_format'));
+                    return true;
+                }
+                $rid = $this->autoInteraction->addRule($targetChatId, $targetSender, $parsed['trigger'], $parsed['reply'], $userId);
+                Connection::execute('UPDATE admin_connections SET pending_input_action = NULL WHERE user_id = ?', [$userId]);
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'ai_rule_added', [
+                    'id' => $rid,
+                    'target' => $this->i18n->get($lang, 'ai_target_' . $targetSender),
+                ]));
+                return true;
+            }
+            Connection::execute('UPDATE admin_connections SET pending_input_action = NULL WHERE user_id = ?', [$userId]);
+            return false;
+        }
+
+        if (!$this->permissions->isSudo($userId)) {
+            return false;
+        }
+
+        if ($pending === 'bot_name' && $text !== '') {
+            $newName = mb_substr($text, 0, 64, 'UTF-8');
+            $this->settings->setBotState('bot_display_name', $newName);
+            Connection::execute('UPDATE admin_connections SET pending_input_action = NULL WHERE user_id = ?', [$userId]);
+            $this->api->sendMessage($chatId, $this->i18n->get($lang, 'bot_name_updated', [
+                'bot_name' => InputValidator::escapeHtml($newName),
+            ]));
+            return true;
+        }
+
+        if ($pending === 'bot_icon' && !empty($msg['photo']) && is_array($msg['photo'])) {
+            $largest = end($msg['photo']);
+            if (is_array($largest) && !empty($largest['file_id'])) {
+                $this->settings->setBotState('bot_icon_file_id', (string) $largest['file_id']);
+                $this->settings->setBotState('bot_icon_enabled', '1');
+                Connection::execute('UPDATE admin_connections SET pending_input_action = NULL WHERE user_id = ?', [$userId]);
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'bot_icon_synced'));
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private function handleBotMembershipChange(Update $update): void
@@ -163,6 +254,24 @@ final class MessageHandler
 
         $this->settings->ensureChat($chatId, (string) ($chat['type'] ?? 'supergroup'), (string) ($chat['title'] ?? ''), $chat['username'] ?? null);
         Connection::execute('UPDATE chats SET is_active = ?, bot_is_admin = ? WHERE chat_id = ?', [$isActive, $isAdmin, $chatId]);
+
+        if (!empty($m['from']) && is_array($m['from'])) {
+            $this->settings->ensureUser($m['from'], $chatId);
+            if ($isAdmin === 1) {
+                $adderId = (int) ($m['from']['id'] ?? 0);
+                if ($adderId > 0) {
+                    $this->channelGuard->getOrCreateGuard($chatId);
+                    Connection::execute(
+                        'UPDATE channel_guards SET owner_id = ? WHERE channel_id = ? AND owner_id = 0',
+                        [$adderId, $chatId]
+                    );
+                }
+            }
+        }
+
+        if ($isAdmin === 1) {
+            $this->channelGuard->syncChatAdminsToSnapshots($chatId);
+        }
     }
 
     /**
@@ -188,8 +297,13 @@ final class MessageHandler
 
         $cfg = $this->settings->getSettings($chatId);
         if (!empty($cfg['features']['captcha_gate_enabled']) && ($cfg['captcha_mode'] ?? '') === 'join_request') {
-            $this->api->sendMessage($userId, "🛡️ Please solve verification to join <b>" . InputValidator::escapeHtml((string) ($chat['title'] ?? 'Group')) . "</b>.", [
-                [['text' => '✅ Verify & Join', 'callback_data' => "cap:ans:{$chatId}:{$userId}:pass"]],
+            $userLang = $this->i18n->detectUserLanguage(
+                isset($user['language_code']) ? (string) $user['language_code'] : null,
+                $this->settings->getChatLanguage($chatId)
+            );
+            $title = InputValidator::escapeHtml((string) ($chat['title'] ?? (string) $chatId));
+            $this->api->sendMessage($userId, $this->i18n->get($userLang, 'join_req_verify_prompt', ['chat' => $title]), [
+                [['text' => '✅ ' . $this->i18n->get($userLang, 'btn_verify_join_req'), 'callback_data' => "cap:ans:{$chatId}:{$userId}:pass"]],
             ]);
             return;
         }
@@ -200,16 +314,29 @@ final class MessageHandler
      */
     private function handleChatMemberUpdate(array $cm): void
     {
+        // Enforce Channel & Group Anti-Admin Deletion, Anti-Unauth Promote, and Nuke Shield
+        $this->channelGuard->handleChatMemberSecurity($cm);
+
         $oldStatus = (string) ($cm['old_chat_member']['status'] ?? '');
         $newStatus = (string) ($cm['new_chat_member']['status'] ?? '');
         $user = $cm['new_chat_member']['user'] ?? [];
         $chat = $cm['chat'] ?? [];
         $chatId = (int) ($chat['id'] ?? 0);
-        if ($chatId === 0 || empty($user['id'])) {
+        $userId = (int) ($user['id'] ?? 0);
+        if ($chatId === 0 || $userId === 0) {
+            return;
+        }
+
+        $chatType = (string) ($chat['type'] ?? 'supergroup');
+        if ($chatType === 'channel') {
             return;
         }
 
         if (in_array($oldStatus, ['left', 'kicked'], true) && in_array($newStatus, ['member', 'restricted'], true)) {
+            $memberRow = Connection::fetchOne('SELECT role FROM chat_members WHERE chat_id = ? AND user_id = ?', [$chatId, $userId]);
+            if ($memberRow !== null && in_array($memberRow['role'], ['creator', 'admin'], true)) {
+                return;
+            }
             $this->handleNewMembers($chatId, $chat, [$user], (int) ($cm['from']['id'] ?? 0));
         }
     }
@@ -227,15 +354,22 @@ final class MessageHandler
             }
             $this->settings->ensureUser($member, $chatId);
 
-            // Lock unauthorized bot additions
-            if (!empty($member['is_bot']) && $this->settings->isLocked($chatId, 'bots')) {
-                if (!$this->permissions->isChatAdmin($chatId, $inviterId)) {
+            if (!empty($member['is_bot'])) {
+                if ($this->settings->isLocked($chatId, 'bots') && !$this->permissions->isChatAdmin($chatId, $inviterId)) {
                     $this->api->banChatMember($chatId, $userId);
-                    continue;
                 }
+                continue;
             }
 
-            // Global ban & Federation ban enforcement on join
+            // Deduplicate double join events fired by both new_chat_members and chat_member
+            $dedupKey = "join_seen_{$chatId}_{$userId}";
+            $now = time();
+            $lastSeen = (int) $this->settings->getBotState($dedupKey, '0');
+            if ($lastSeen > 0 && ($now - $lastSeen) <= 15) {
+                continue;
+            }
+            $this->settings->setBotState($dedupKey, (string) $now);
+
             if ($this->settings->isFeatureEnabled($chatId, 'global_ban_enforce') && $this->moderation->isGloballyBanned($userId)) {
                 $this->api->banChatMember($chatId, $userId);
                 continue;
@@ -245,12 +379,10 @@ final class MessageHandler
                 continue;
             }
 
-            // Anti-Raid burst check
             if ($this->protection->trackJoinAndCheckRaid($chatId, $userId)) {
                 continue;
             }
 
-            // CAPTCHA gate vs immediate Welcome
             if ($this->settings->isFeatureEnabled($chatId, 'captcha_gate_enabled')) {
                 $this->captcha->challengeNewMember($chatId, $member);
             } else {

@@ -144,22 +144,19 @@ final class FederationService
         );
     }
 
-    public function formatFedInfo(string $fedId): string
+    public function formatFedInfo(string $fedId, ?\AegisGuard\Bot\I18n\Translator $i18n = null, string $lang = 'en'): string
     {
         $fed = Connection::fetchOne('SELECT * FROM federations WHERE fed_id = ?', [$fedId]);
         if ($fed === null) {
-            return 'Federation not found.';
+            return $i18n !== null ? $i18n->get($lang, 'cmd_fed_not_found') : '❌';
         }
         $chatCnt = Connection::fetchOne('SELECT COUNT(*) AS cnt FROM fed_chats WHERE fed_id = ?', [$fedId]);
         $banCnt = Connection::fetchOne('SELECT COUNT(*) AS cnt FROM fed_bans WHERE fed_id = ?', [$fedId]);
         $admCnt = Connection::fetchOne('SELECT COUNT(*) AS cnt FROM fed_admins WHERE fed_id = ?', [$fedId]);
 
-        return "🌐 <b>Federation Info</b>\n"
-            . "• Name: <b>" . InputValidator::escapeHtml((string) $fed['fed_name']) . "</b>\n"
-            . "• ID: <code>{$fedId}</code>\n"
-            . "• Owner: <code>{$fed['owner_id']}</code>\n"
-            . "• Connected Chats: <b>" . ($chatCnt['cnt'] ?? 0) . "</b>\n"
-            . "• Admins: <b>" . ($admCnt['cnt'] ?? 0) . "</b>\n"
-            . "• Fed Bans: <b>" . ($banCnt['cnt'] ?? 0) . "</b>";
+        $info = "🌐 <b>" . InputValidator::escapeHtml((string) $fed['fed_name']) . "</b>\n"
+            . "<code>{$fedId}</code> | <code>{$fed['owner_id']}</code>\n"
+            . "💬 <b>" . ($chatCnt['cnt'] ?? 0) . "</b> | 👑 <b>" . ($admCnt['cnt'] ?? 0) . "</b> | 🔨 <b>" . ($banCnt['cnt'] ?? 0) . "</b>";
+        return $info;
     }
 }

@@ -190,4 +190,126 @@ final class InputValidator
             'keyboard' => $rows,
         ];
     }
+
+    /**
+     * Estimates visual column width of a button label (CJK/Hangul/Emoji count ~2 cols, Arabic ~1.15 cols).
+     */
+    public static function displayWidth(string $text): float
+    {
+        $chars = preg_split('//u', trim($text), -1, PREG_SPLIT_NO_EMPTY);
+        if ($chars === false || $chars === []) {
+            return 0.0;
+        }
+        $width = 0.0;
+        foreach ($chars as $ch) {
+            $cp = self::utf8Ord($ch);
+            if ($cp >= 0x1F000 || ($cp >= 0x2600 && $cp <= 0x27BF)) {
+                $width += 2.1;
+            } elseif (
+                ($cp >= 0x1100 && $cp <= 0x11FF)
+                || ($cp >= 0x2E80 && $cp <= 0x9FFF)
+                || ($cp >= 0xAC00 && $cp <= 0xD7AF)
+                || ($cp >= 0xF900 && $cp <= 0xFAFF)
+            ) {
+                $width += 1.9;
+            } elseif (($cp >= 0x0590 && $cp <= 0x06FF) || ($cp >= 0xFB50 && $cp <= 0xFEFF)) {
+                $width += 1.15;
+            } elseif ($cp >= 0x41 && $cp <= 0x5A) {
+                $width += 1.1;
+            } else {
+                $width += 1.0;
+            }
+        }
+        return $width;
+    }
+
+    /**
+     * Adaptive inline keyboard builder:
+     * Only pairs two short buttons when both fit comfortably side-by-side without clipping.
+     * Any longer button expands automatically to its own full-width row (width of two buttons).
+     *
+     * @param list<array<string, mixed>> $buttons
+     * @return list<list<array<string, mixed>>>
+     */
+    public static function layoutButtons(array $buttons, float $maxPairWeight = 13.0): array
+    {
+        $rows = [];
+        $pending = null;
+        $pendingWeight = 0.0;
+
+        foreach ($buttons as $btn) {
+            $w = self::displayWidth((string) ($btn['text'] ?? ''));
+            if ($w > $maxPairWeight) {
+                if ($pending !== null) {
+                    $rows[] = [$pending];
+                    $pending = null;
+                    $pendingWeight = 0.0;
+                }
+                $rows[] = [$btn];
+                continue;
+            }
+
+            if ($pending === null) {
+                $pending = $btn;
+                $pendingWeight = $w;
+            } elseif (($pendingWeight + $w) <= ($maxPairWeight * 2.0)) {
+                $rows[] = [$pending, $btn];
+                $pending = null;
+                $pendingWeight = 0.0;
+            } else {
+                $rows[] = [$pending];
+                $pending = $btn;
+                $pendingWeight = $w;
+            }
+        }
+
+        if ($pending !== null) {
+            $rows[] = [$pending];
+        }
+
+        return $rows;
+    }
+
+    /**
+     * Packs an explicit row of buttons (e.g., nav/utility buttons), wrapping onto full-width rows if too wide.
+     *
+     * @param list<array<string, mixed>> $rowButtons
+     * @return list<list<array<string, mixed>>>
+     */
+    public static function layoutRow(array $rowButtons, float $maxRowWeight = 26.0): array
+    {
+        if ($rowButtons === []) {
+            return [];
+        }
+        $total = 0.0;
+        foreach ($rowButtons as $btn) {
+            $total += self::displayWidth((string) ($btn['text'] ?? '')) + 1.5;
+        }
+        if ($total <= $maxRowWeight) {
+            return [$rowButtons];
+        }
+        return self::layoutButtons($rowButtons, $maxRowWeight / 2.0);
+    }
+
+    private static function utf8Ord(string $ch): int
+    {
+        $bytes = unpack('C*', $ch);
+        if (!is_array($bytes) || $bytes === []) {
+            return 0;
+        }
+        $b1 = $bytes[1];
+        if ($b1 < 0x80) {
+            return $b1;
+        }
+        if (($b1 & 0xE0) === 0xC0 && isset($bytes[2])) {
+            return (($b1 & 0x1F) << 6) | ($bytes[2] & 0x3F);
+        }
+        if (($b1 & 0xF0) === 0xE0 && isset($bytes[3])) {
+            return (($b1 & 0x0F) << 12) | (($bytes[2] & 0x3F) << 6) | ($bytes[3] & 0x3F);
+        }
+        if (($b1 & 0xF8) === 0xF0 && isset($bytes[4])) {
+            return (($b1 & 0x07) << 18) | (($bytes[2] & 0x3F) << 12) | (($bytes[3] & 0x3F) << 6) | ($bytes[4] & 0x3F);
+        }
+        return 0;
+    }
 }

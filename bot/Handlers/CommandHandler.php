@@ -11,6 +11,7 @@ use AegisGuard\Bot\I18n\Translator;
 use AegisGuard\Bot\Security\InputValidator;
 use AegisGuard\Bot\Security\PermissionService;
 use AegisGuard\Bot\Services\AdminRestrictionService;
+use AegisGuard\Bot\Services\AutoInteractionService;
 use AegisGuard\Bot\Services\AutomationService;
 use AegisGuard\Bot\Services\ChannelGuardService;
 use AegisGuard\Bot\Services\ChatSettingsService;
@@ -21,8 +22,9 @@ use AegisGuard\Bot\Telegram\ApiClient;
 use AegisGuard\Bot\Telegram\Update;
 
 /**
- * Unified Command Dispatcher covering 110+ slash/prefix commands across
- * GroupHelper, MissRose, GroupButler, TeleGuard, ChannelGuard, and LibreGroupHelp.
+ * Unified Command Dispatcher covering 110+ slash/prefix commands
+ * with strict role separation (/admin strictly for Bot Administrator)
+ * and 100% localized 8-language replies.
  */
 final class CommandHandler
 {
@@ -37,7 +39,8 @@ final class CommandHandler
         private readonly AdminRestrictionService $adminRestrict,
         private readonly FederationService $federation,
         private readonly AdminPanelHandler $adminPanel,
-        private readonly Translator $i18n
+        private readonly Translator $i18n,
+        private readonly ?AutoInteractionService $autoInteraction = null
     ) {
     }
 
@@ -62,7 +65,6 @@ final class CommandHandler
         $cmdToken = substr($parts[0], 1);
         $argString = trim($parts[1] ?? '');
 
-        // Strip @botusername suffix
         if (str_contains($cmdToken, '@')) {
             [$cmdOnly, $targetBot] = explode('@', $cmdToken, 2);
             $myBot = strtolower(ltrim(Env::get('BOT_USERNAME', ''), '@'));
@@ -75,16 +77,45 @@ final class CommandHandler
         $cmd = strtolower($cmdToken);
         $chatId = $update->getChatId();
         $userId = $update->getUserId();
+        $from = $msg['from'] ?? [];
         $isPrivate = $update->getChatType() === 'private';
         $messageId = (int) ($msg['message_id'] ?? 0);
         $lang = $this->settings->getChatLanguage($chatId);
 
-        // Optional clean commands in groups
+        $botOnlyCommands = [
+            'start',
+            'admin',
+            'mypanel',
+            'panel',
+            'settings',
+            'menu',
+            'dashboard',
+            'setbotname',
+            'setbotlang',
+            'setboticon',
+        ];
+        if (!$isPrivate && in_array($cmd, $botOnlyCommands, true)) {
+            $this->api->deleteMessage($chatId, $messageId);
+            $botUsername = ltrim(Env::get('BOT_USERNAME', 'AegisGuardBot'), '@');
+            $noticeRes = $this->api->sendMessage(
+                $chatId,
+                $this->i18n->get($lang, 'err_cmd_bot_only'),
+                [[['text' => '🤖 ' . $this->i18n->get($lang, 'btn_contact_bot'), 'url' => "https://t.me/{$botUsername}?start=grp_{$chatId}"]]]
+            );
+            $noticeMsgId = (int) ($noticeRes['result']['message_id'] ?? 0);
+            if ($noticeMsgId > 0 && $userId > 0) {
+                Connection::execute(
+                    'INSERT INTO pending_group_notices (user_id, chat_id, notice_message_id) VALUES (?, ?, ?)',
+                    [$userId, $chatId, $noticeMsgId]
+                );
+            }
+            return true;
+        }
+
         if (!$isPrivate && $this->settings->isFeatureEnabled($chatId, 'clean_bot_commands')) {
             $this->api->deleteMessage($chatId, $messageId);
         }
 
-        // Resolve effective managed chat if running in PM via /connect
         $targetChatId = $chatId;
         if ($isPrivate) {
             $conn = Connection::fetchOne('SELECT connected_chat_id FROM admin_connections WHERE user_id = ?', [$userId]);
@@ -100,42 +131,91 @@ final class CommandHandler
                     $this->adminPanel->openPanel($chatId, $userId, true, $cid);
                     return true;
                 }
-                $botName = Env::get('BOT_USERNAME', 'AegisGuardBot');
-                $keyboard = [
-                    [
-                        ['text' => '➕ ' . $this->i18n->get($lang, 'btn_add_to_group'), 'url' => "https://t.me/" . ltrim($botName, '@') . "?startgroup=true"],
-                        ['text' => '⚙️ ' . $this->i18n->get($lang, 'btn_admin_panel'), 'callback_data' => 'adm:select_chat'],
-                    ],
-                    [
-                        ['text' => '📖 ' . $this->i18n->get($lang, 'btn_help'), 'callback_data' => 'help:main'],
-                    ],
-                ];
-                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'start_welcome', [
-                    'total' => FeatureRegistry::countTotal(),
-                    'langs' => count(Translator::LANGUAGES),
-                ]), $keyboard);
+                $this->adminPanel->renderStartScreen($chatId, $from);
                 return true;
 
             case 'help':
-                $keyboard = [
-                    [
-                        ['text' => '⚖️ Moderation', 'callback_data' => 'help:mod'],
-                        ['text' => '🔒 Locks & Anti-Spam', 'callback_data' => 'help:locks'],
-                    ],
-                    [
-                        ['text' => '📡 Channel Guard', 'callback_data' => 'help:channel'],
-                        ['text' => '🌐 Federations', 'callback_data' => 'help:fed'],
-                    ],
-                ];
+                $keyboard = InputValidator::layoutButtons([
+                    ['text' => '⚖️ ' . $this->i18n->get($lang, 'help_btn_mod'), 'callback_data' => 'help:mod'],
+                    ['text' => '🔒 ' . $this->i18n->get($lang, 'help_btn_locks'), 'callback_data' => 'help:locks'],
+                    ['text' => '📡 ' . $this->i18n->get($lang, 'help_btn_channel'), 'callback_data' => 'help:channel'],
+                    ['text' => '🌐 ' . $this->i18n->get($lang, 'help_btn_fed'), 'callback_data' => 'help:fed'],
+                ]);
                 $this->api->sendMessage($chatId, $this->i18n->get($lang, 'help_overview', ['total' => FeatureRegistry::countTotal()]), $keyboard);
                 return true;
 
             case 'admin':
+                if (!$this->permissions->isSudo($userId)) {
+                    $this->api->sendMessage($chatId, $this->i18n->get($lang, 'err_bot_admin_only'));
+                    return true;
+                }
+                $this->adminPanel->openPanel($chatId, $userId, $isPrivate);
+                return true;
+
+            case 'mypanel':
             case 'panel':
             case 'settings':
             case 'menu':
             case 'dashboard':
-                $this->adminPanel->openPanel($chatId, $userId, $isPrivate);
+                if ($this->permissions->isSudo($userId)) {
+                    $this->adminPanel->openPanel($chatId, $userId, $isPrivate);
+                } else {
+                    $this->adminPanel->renderUserControlPanel($chatId, $userId, $from);
+                }
+                return true;
+
+            case 'setbotname':
+                if (!$this->permissions->isSudo($userId)) {
+                    $this->api->sendMessage($chatId, $this->i18n->get($lang, 'err_bot_admin_only'));
+                    return true;
+                }
+                if ($argString === '') {
+                    $this->api->sendMessage($chatId, $this->i18n->get($lang, 'bot_name_prompt'));
+                    return true;
+                }
+                $newName = mb_substr($argString, 0, 64, 'UTF-8');
+                $this->settings->setBotState('bot_display_name', $newName);
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'bot_name_updated', [
+                    'bot_name' => InputValidator::escapeHtml($newName),
+                ]));
+                return true;
+
+            case 'setbotlang':
+                if (!$this->permissions->isSudo($userId)) {
+                    $this->api->sendMessage($chatId, $this->i18n->get($lang, 'err_bot_admin_only'));
+                    return true;
+                }
+                $code = strtolower(trim($argString));
+                if (!isset(Translator::LANGUAGES[$code])) {
+                    $msgRes = $this->api->sendMessage($chatId, $this->i18n->get($lang, 'loading_text'));
+                    $mid = (int) ($msgRes['result']['message_id'] ?? 0);
+                    if ($mid > 0) {
+                        $this->adminPanel->renderBotDefaultLangMenu($chatId, $userId, $mid);
+                    }
+                    return true;
+                }
+                $this->settings->setBotState('bot_default_lang', $code);
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'bot_default_lang_updated', [
+                    'lang' => $this->i18n->localizedLanguageName($lang, $code),
+                ]));
+                return true;
+
+            case 'setboticon':
+                if (!$this->permissions->isSudo($userId)) {
+                    $this->api->sendMessage($chatId, $this->i18n->get($lang, 'err_bot_admin_only'));
+                    return true;
+                }
+                $photos = $msg['reply_to_message']['photo'] ?? $msg['photo'] ?? null;
+                if (is_array($photos) && $photos !== []) {
+                    $largest = end($photos);
+                    if (is_array($largest) && !empty($largest['file_id'])) {
+                        $this->settings->setBotState('bot_icon_file_id', (string) $largest['file_id']);
+                        $this->settings->setBotState('bot_icon_enabled', '1');
+                        $this->api->sendMessage($chatId, $this->i18n->get($lang, 'bot_icon_synced'));
+                        return true;
+                    }
+                }
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'bot_icon_prompt'));
                 return true;
 
             case 'connect':
@@ -163,39 +243,49 @@ final class CommandHandler
 
             case 'ping':
                 $start = microtime(true);
-                $res = $this->api->sendMessage($chatId, '🏓 Pong...');
+                $res = $this->api->sendMessage($chatId, $this->i18n->get($lang, 'bot_ping_waiting'));
                 $ms = (int) round((microtime(true) - $start) * 1000);
                 if (!empty($res['result']['message_id'])) {
-                    $this->api->editMessageText($chatId, (int) $res['result']['message_id'], "🏓 <b>Pong!</b> Latency: <code>{$ms}ms</code>");
+                    $this->api->editMessageText($chatId, (int) $res['result']['message_id'], $this->i18n->get($lang, 'bot_ping_result', ['ms' => $ms]));
                 }
                 return true;
 
             case 'status':
                 $chatsCnt = Connection::fetchOne('SELECT COUNT(*) AS cnt FROM chats WHERE is_active = 1');
                 $usersCnt = Connection::fetchOne('SELECT COUNT(*) AS cnt FROM users');
-                $this->api->sendMessage($chatId, sprintf(
-                    "🟢 <b>AegisGuard Bot Status</b>\n• PHP: <code>%s</code>\n• Features: <b>%d</b>\n• Languages: <b>%d</b>\n• Tracked Chats: <b>%d</b>\n• Known Users: <b>%d</b>",
-                    PHP_VERSION,
-                    FeatureRegistry::countTotal(),
-                    count(Translator::LANGUAGES),
-                    (int) ($chatsCnt['cnt'] ?? 0),
-                    (int) ($usersCnt['cnt'] ?? 0)
-                ));
+                $botName = $this->settings->getBotDisplayName($lang, $this->i18n);
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'bot_status_title', [
+                    'bot_name' => InputValidator::escapeHtml($botName),
+                    'features' => FeatureRegistry::countTotal(),
+                    'langs' => count(Translator::LANGUAGES),
+                    'chats' => (int) ($chatsCnt['cnt'] ?? 0),
+                    'users' => (int) ($usersCnt['cnt'] ?? 0),
+                ]));
                 return true;
 
             case 'features':
-                $lines = ["🚀 <b>AegisGuard Capabilities (" . FeatureRegistry::countTotal() . " Features)</b>\n"];
+                $botName = $this->settings->getBotDisplayName($lang, $this->i18n);
+                $lines = [
+                    $this->i18n->get($lang, 'features_catalog_title', [
+                        'bot_name' => InputValidator::escapeHtml($botName),
+                        'total' => FeatureRegistry::countTotal(),
+                    ]),
+                    '',
+                ];
                 foreach (FeatureRegistry::all() as $cat) {
-                    $lines[] = $cat['icon'] . ' <b>' . $this->i18n->get($lang, $cat['title_key']) . '</b> — ' . count($cat['features']) . ' features';
+                    $lines[] = $cat['icon'] . ' <b>' . $this->i18n->get($lang, $cat['title_key']) . '</b> — ' . count($cat['features']);
                 }
                 $this->api->sendMessage($chatId, implode("\n", $lines));
                 return true;
 
             case 'id':
                 $replyId = (int) ($msg['reply_to_message']['from']['id'] ?? 0);
-                $text = "🆔 <b>Chat ID:</b> <code>{$chatId}</code>\n👤 <b>Your ID:</b> <code>{$userId}</code>";
+                $text = $this->i18n->get($lang, 'cmd_id_text', [
+                    'chat_id' => $chatId,
+                    'user_id' => $userId,
+                ]);
                 if ($replyId > 0) {
-                    $text .= "\n↩️ <b>Replied User ID:</b> <code>{$replyId}</code>";
+                    $text .= $this->i18n->get($lang, 'cmd_id_reply', ['reply_id' => $replyId]);
                 }
                 $this->api->sendMessage($chatId, $text);
                 return true;
@@ -206,35 +296,36 @@ final class CommandHandler
                 $u = Connection::fetchOne('SELECT * FROM users WHERE user_id = ?', [$targetId]);
                 $m = Connection::fetchOne('SELECT * FROM chat_members WHERE chat_id = ? AND user_id = ?', [$targetChatId, $targetId]);
                 $w = $this->moderation->getWarnings($targetChatId, $targetId);
-                $name = InputValidator::escapeHtml((string) ($u['first_name'] ?? 'User'));
+                $name = InputValidator::escapeHtml((string) ($u['first_name'] ?? (string) $targetId));
                 $uname = !empty($u['username']) ? '@' . InputValidator::escapeHtml((string) $u['username']) : '-';
-                $this->api->sendMessage($chatId, sprintf(
-                    "👤 <b>User Info</b>\n• Name: <b>%s</b>\n• Username: %s\n• ID: <code>%d</code>\n• Role: <b>%s</b>\n• Level / XP: <b>Lv.%d (%d XP)</b>\n• Reputation: <b>%d</b>\n• Active Warns: <b>%d</b>",
-                    $name,
-                    $uname,
-                    $targetId,
-                    (string) ($m['role'] ?? 'member'),
-                    (int) ($m['level'] ?? 1),
-                    (int) ($m['xp'] ?? 0),
-                    (int) ($m['reputation'] ?? 0),
-                    count($w)
-                ));
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_whois_title', [
+                    'name' => $name,
+                    'uname' => $uname,
+                    'id' => $targetId,
+                    'level' => (int) ($m['level'] ?? 1),
+                    'xp' => (int) ($m['xp'] ?? 0),
+                    'rep' => (int) ($m['reputation'] ?? 0),
+                    'warns' => count($w),
+                ]));
                 return true;
 
             case 'lang':
-                if (!$this->requireAdmin($chatId, $targetChatId, $userId, $lang)) {
+                if (!$isPrivate && !$this->requireAdmin($chatId, $targetChatId, $userId, $lang)) {
                     return true;
                 }
+                $langTarget = $isPrivate ? $chatId : $targetChatId;
                 if ($argString !== '' && isset(Translator::LANGUAGES[strtolower($argString)])) {
                     $code = strtolower($argString);
-                    $this->settings->setChatLanguage($targetChatId, $code);
-                    $this->api->sendMessage($chatId, $this->i18n->get($code, 'lang_updated', ['lang' => Translator::LANGUAGES[$code]['name']]));
+                    $this->settings->setChatLanguage($langTarget, $code);
+                    $this->api->sendMessage($chatId, $this->i18n->get($code, 'lang_updated', [
+                        'lang' => $this->i18n->localizedLanguageName($code, $code),
+                    ]));
                     return true;
                 }
-                $msgRes = $this->api->sendMessage($chatId, 'Loading...');
+                $msgRes = $this->api->sendMessage($chatId, $this->i18n->get($lang, 'loading_text'));
                 $mid = (int) ($msgRes['result']['message_id'] ?? 0);
                 if ($mid > 0) {
-                    $this->adminPanel->renderLanguageMenu($chatId, $targetChatId, $mid);
+                    $this->adminPanel->renderUserLanguageMenu($chatId, $langTarget, $mid);
                 }
                 return true;
 
@@ -255,7 +346,7 @@ final class CommandHandler
             case 'about':
                 $row = Connection::fetchOne('SELECT about_text, title FROM chats WHERE chat_id = ?', [$targetChatId]);
                 $about = !empty($row['about_text']) ? InputValidator::escapeHtml((string) $row['about_text']) : '-';
-                $this->api->sendMessage($chatId, "ℹ️ <b>" . InputValidator::escapeHtml((string) ($row['title'] ?? 'Group')) . "</b>\n\n{$about}");
+                $this->api->sendMessage($chatId, "ℹ️ <b>" . InputValidator::escapeHtml((string) ($row['title'] ?? (string) $targetChatId)) . "</b>\n\n{$about}");
                 return true;
 
             case 'setabout':
@@ -263,7 +354,7 @@ final class CommandHandler
                     return true;
                 }
                 Connection::execute('UPDATE chats SET about_text = ? WHERE chat_id = ?', [$argString, $targetChatId]);
-                $this->api->sendMessage($chatId, '✅ Group description updated.');
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_about_saved'));
                 return true;
 
             case 'ban':
@@ -304,7 +395,7 @@ final class CommandHandler
                 }
                 $targetId = $this->resolveTargetUserId($msg, $argString);
                 if ($targetId === null) {
-                    $this->api->sendMessage($chatId, 'Usage: <code>/adminmute @admin 6h|2d [reason]</code>');
+                    $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_adminmute_usage'));
                     return true;
                 }
                 [$dur, $reason] = $this->extractDurationAndReason($argString, true);
@@ -313,7 +404,7 @@ final class CommandHandler
                 }
                 $res = $this->adminRestrict->restrictAdminMessages($targetChatId, $targetId, $dur, $userId, $reason);
                 if (empty($res['ok'])) {
-                    $this->api->sendMessage($chatId, '⛔ Cannot restrict the Group Creator or Bot Owner.');
+                    $this->api->sendMessage($chatId, $this->i18n->get($lang, 'err_cannot_restrict_creator'));
                     return true;
                 }
                 $this->api->sendMessage($chatId, $this->i18n->get($lang, 'admin_muted_ok', [
@@ -341,38 +432,41 @@ final class CommandHandler
                     return true;
                 }
                 $role = $this->permissions->isChatCreator($targetChatId, $userId) ? 'creator' : 'admin';
-                $this->adminRestrict->registerAdmin($targetChatId, $userId, $userId, $role, 'Registered via /regadmin');
+                $this->adminRestrict->registerAdmin($targetChatId, $userId, $userId, $role, '');
                 $this->api->sendMessage($chatId, $this->i18n->get($lang, 'admin_reg_done'));
                 return true;
 
             case 'assignadmin':
                 if (!$this->permissions->isChatCreator($targetChatId, $userId) && !$this->permissions->isSudo($userId)) {
-                    $this->api->sendMessage($chatId, '⛔ Only the Group Creator can assign admins.');
+                    $this->api->sendMessage($chatId, $this->i18n->get($lang, 'err_creator_only'));
                     return true;
                 }
                 $targetId = $this->resolveTargetUserId($msg, $argString);
                 if ($targetId === null) {
-                    $this->api->sendMessage($chatId, 'Usage: <code>/assignadmin @user [admin|moderator]</code>');
+                    $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_assign_usage'));
                     return true;
                 }
                 $role = str_contains(strtolower($argString), 'moderator') ? 'moderator' : 'admin';
                 if ($role === 'admin') {
                     $this->api->promoteChatMember($targetChatId, $targetId, true);
                 }
-                $this->adminRestrict->registerAdmin($targetChatId, $targetId, $userId, $role, 'Assigned by creator');
-                $this->api->sendMessage($chatId, "✅ Assigned & registered <code>{$targetId}</code> as <b>{$role}</b>.");
+                $this->adminRestrict->registerAdmin($targetChatId, $targetId, $userId, $role, '');
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_assigned_ok', [
+                    'user_id' => $targetId,
+                    'role' => $role,
+                ]));
                 return true;
 
             case 'revokeadmin':
                 if (!$this->permissions->isChatCreator($targetChatId, $userId) && !$this->permissions->isSudo($userId)) {
-                    $this->api->sendMessage($chatId, '⛔ Only the Group Creator can revoke admins.');
+                    $this->api->sendMessage($chatId, $this->i18n->get($lang, 'err_creator_only'));
                     return true;
                 }
                 $targetId = $this->resolveTargetUserId($msg, $argString);
                 if ($targetId !== null) {
                     $this->adminRestrict->revokeAssignedAdmin($targetChatId, $targetId, $userId);
                     $this->api->promoteChatMember($targetChatId, $targetId, false);
-                    $this->api->sendMessage($chatId, "❌ Revoked admin privileges & registration for <code>{$targetId}</code>.");
+                    $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_revoked_ok', ['user_id' => $targetId]));
                 }
                 return true;
 
@@ -381,7 +475,10 @@ final class CommandHandler
                     return true;
                 }
                 $next = $this->settings->toggleFeature($targetChatId, 'auto_interaction_enabled', $userId);
-                $this->api->sendMessage($chatId, '🤖 Auto Interaction: <b>' . ($next ? 'ON' : 'OFF') . '</b>');
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_action_toggled', [
+                    'name' => $this->i18n->featureLabel($lang, 'auto_interaction_enabled'),
+                    'state' => $this->i18n->get($lang, $next ? 'status_on' : 'status_off'),
+                ]));
                 return true;
 
             case 'kick':
@@ -448,7 +545,7 @@ final class CommandHandler
                 $targetId = $this->resolveTargetUserId($msg, $argString);
                 if ($targetId !== null) {
                     $left = $this->moderation->removeLastWarn($targetChatId, $targetId, $userId);
-                    $this->api->sendMessage($chatId, "✅ Warn removed. Remaining: <b>{$left}</b>");
+                    $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_warn_removed', ['left' => $left]));
                 }
                 return true;
 
@@ -459,16 +556,16 @@ final class CommandHandler
                 $targetId = $this->resolveTargetUserId($msg, $argString);
                 if ($targetId !== null) {
                     $this->moderation->resetWarns($targetChatId, $targetId, $userId);
-                    $this->api->sendMessage($chatId, "✅ All warnings reset for <code>{$targetId}</code>.");
+                    $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_warns_reset', ['user_id' => $targetId]));
                 }
                 return true;
 
             case 'warns':
                 $targetId = $this->resolveTargetUserId($msg, $argString) ?? $userId;
                 $warns = $this->moderation->getWarnings($targetChatId, $targetId);
-                $lines = ["⚠️ <b>Active Warnings (" . count($warns) . ")</b>"];
+                $lines = [$this->i18n->get($lang, 'cmd_warns_title', ['count' => count($warns)])];
                 foreach ($warns as $i => $w) {
-                    $lines[] = ($i + 1) . '. ' . InputValidator::escapeHtml((string) ($w['reason'] ?: 'No reason'));
+                    $lines[] = ($i + 1) . '. ' . InputValidator::escapeHtml((string) ($w['reason'] ?: '-'));
                 }
                 $this->api->sendMessage($chatId, implode("\n", $lines));
                 return true;
@@ -479,7 +576,7 @@ final class CommandHandler
                 }
                 $lim = max(1, min(20, (int) $argString));
                 $this->settings->updateSettingColumn($targetChatId, 'warn_limit', $lim);
-                $this->api->sendMessage($chatId, "✅ Warn limit set to <b>{$lim}</b>.");
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_warn_limit_set', ['limit' => $lim]));
                 return true;
 
             case 'setwarnmode':
@@ -489,7 +586,9 @@ final class CommandHandler
                 $mode = strtolower(trim($argString));
                 if (in_array($mode, ['ban', 'kick', 'mute', 'tmute', 'tban', 'softban'], true)) {
                     $this->settings->updateSettingColumn($targetChatId, 'warn_mode', $mode);
-                    $this->api->sendMessage($chatId, "✅ Warn limit action set to <b>{$mode}</b>.");
+                    $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_warn_mode_set', [
+                        'mode' => $this->i18n->get($lang, 'warn_mode_' . $mode),
+                    ]));
                 }
                 return true;
 
@@ -501,18 +600,18 @@ final class CommandHandler
                 $lockKey = strtolower(trim($argString));
                 $lockMap = FeatureRegistry::lockKeyToFeatureMap();
                 if ($lockKey === '' || !isset($lockMap[$lockKey])) {
-                    $this->api->sendMessage($chatId, '🔒 Available locks: <code>' . implode(', ', array_keys($lockMap)) . '</code>');
+                    $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_locks_avail', ['locks' => implode(', ', array_keys($lockMap))]));
                     return true;
                 }
                 $state = $cmd === 'lock';
                 $this->settings->setLock($targetChatId, $lockKey, $state, $userId);
-                $this->api->sendMessage($chatId, ($state ? '🔒 Locked' : '🔓 Unlocked') . ": <b>{$lockKey}</b>");
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, $state ? 'cmd_locked_ok' : 'cmd_unlocked_ok', ['lock' => $lockKey]));
                 return true;
 
             case 'locks':
             case 'locktypes':
                 $locks = $this->settings->getAllLocks($targetChatId);
-                $lines = ["🔐 <b>Chat Locks Status</b>"];
+                $lines = [$this->i18n->get($lang, 'cmd_locks_status')];
                 foreach ($locks as $k => $v) {
                     $lines[] = ($v ? '🔒' : '🔓') . " <code>{$k}</code>";
                 }
@@ -527,10 +626,13 @@ final class CommandHandler
                 if ($num > 0) {
                     $this->settings->setFeature($targetChatId, 'anti_flood_enabled', true, $userId);
                     $this->settings->updateSettingColumn($targetChatId, 'flood_limit', max(2, min(50, $num)));
-                    $this->api->sendMessage($chatId, "🚨 Anti-Flood enabled: max <b>{$num}</b> msgs/window.");
+                    $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_antiflood_set', ['num' => $num]));
                 } else {
                     $next = $this->settings->toggleFeature($targetChatId, 'anti_flood_enabled', $userId);
-                    $this->api->sendMessage($chatId, '🚨 Anti-Flood: <b>' . ($next ? 'ON' : 'OFF') . '</b>');
+                    $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_action_toggled', [
+                        'name' => $this->i18n->featureLabel($lang, 'anti_flood_enabled'),
+                        'state' => $this->i18n->get($lang, $next ? 'status_on' : 'status_off'),
+                    ]));
                 }
                 return true;
 
@@ -539,7 +641,10 @@ final class CommandHandler
                     return true;
                 }
                 $next = $this->settings->toggleFeature($targetChatId, 'anti_raid_enabled', $userId);
-                $this->api->sendMessage($chatId, '🛡️ Anti-Raid: <b>' . ($next ? 'ON' : 'OFF') . '</b>');
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_action_toggled', [
+                    'name' => $this->i18n->featureLabel($lang, 'anti_raid_enabled'),
+                    'state' => $this->i18n->get($lang, $next ? 'status_on' : 'status_off'),
+                ]));
                 return true;
 
             case 'lockdown':
@@ -547,7 +652,7 @@ final class CommandHandler
                     return true;
                 }
                 $next = $this->settings->toggleFeature($targetChatId, 'emergency_lockdown_mode', $userId);
-                $this->api->sendMessage($chatId, $next ? '🚨 Emergency Lockdown ACTIVATED!' : '✅ Emergency Lockdown lifted.');
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, $next ? 'cmd_lockdown_on' : 'cmd_lockdown_off'));
                 return true;
 
             case 'nightmode':
@@ -555,7 +660,10 @@ final class CommandHandler
                     return true;
                 }
                 $next = $this->settings->toggleFeature($targetChatId, 'night_mode_schedule', $userId);
-                $this->api->sendMessage($chatId, '🌙 Night Mode: <b>' . ($next ? 'ON' : 'OFF') . '</b>');
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_action_toggled', [
+                    'name' => $this->i18n->featureLabel($lang, 'night_mode_schedule'),
+                    'state' => $this->i18n->get($lang, $next ? 'status_on' : 'status_off'),
+                ]));
                 return true;
 
             case 'captcha':
@@ -563,7 +671,10 @@ final class CommandHandler
                     return true;
                 }
                 $next = $this->settings->toggleFeature($targetChatId, 'captcha_gate_enabled', $userId);
-                $this->api->sendMessage($chatId, '🧩 CAPTCHA Gate: <b>' . ($next ? 'ON' : 'OFF') . '</b>');
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_action_toggled', [
+                    'name' => $this->i18n->get($lang, 'btn_captcha'),
+                    'state' => $this->i18n->get($lang, $next ? 'status_on' : 'status_off'),
+                ]));
                 return true;
 
             case 'welcome':
@@ -571,7 +682,10 @@ final class CommandHandler
                     return true;
                 }
                 $next = $this->settings->toggleFeature($targetChatId, 'welcome_enabled', $userId);
-                $this->api->sendMessage($chatId, '👋 Welcome Messages: <b>' . ($next ? 'ON' : 'OFF') . '</b>');
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_action_toggled', [
+                    'name' => $this->i18n->featureLabel($lang, 'welcome_enabled'),
+                    'state' => $this->i18n->get($lang, $next ? 'status_on' : 'status_off'),
+                ]));
                 return true;
 
             case 'setwelcome':
@@ -579,7 +693,7 @@ final class CommandHandler
                     return true;
                 }
                 $this->welcome->setWelcomeText($targetChatId, $argString);
-                $this->api->sendMessage($chatId, '✅ Welcome message updated.');
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_welcome_saved'));
                 return true;
 
             case 'goodbye':
@@ -587,7 +701,10 @@ final class CommandHandler
                     return true;
                 }
                 $next = $this->settings->toggleFeature($targetChatId, 'goodbye_enabled', $userId);
-                $this->api->sendMessage($chatId, '👋 Goodbye Messages: <b>' . ($next ? 'ON' : 'OFF') . '</b>');
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_action_toggled', [
+                    'name' => $this->i18n->featureLabel($lang, 'goodbye_enabled'),
+                    'state' => $this->i18n->get($lang, $next ? 'status_on' : 'status_off'),
+                ]));
                 return true;
 
             case 'setgoodbye':
@@ -595,7 +712,7 @@ final class CommandHandler
                     return true;
                 }
                 $this->welcome->setGoodbyeText($targetChatId, $argString);
-                $this->api->sendMessage($chatId, '✅ Goodbye message updated.');
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_goodbye_saved'));
                 return true;
 
             case 'filter':
@@ -605,11 +722,11 @@ final class CommandHandler
                 }
                 $fParts = preg_split('/\s+/', $argString, 2) ?: [];
                 if (count($fParts) < 2) {
-                    $this->api->sendMessage($chatId, 'Usage: <code>/filter keyword reply text</code>');
+                    $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_filter_usage'));
                     return true;
                 }
                 $this->automation->saveFilter($targetChatId, $fParts[0], $fParts[1], $userId);
-                $this->api->sendMessage($chatId, '⚡ Filter saved for <code>' . InputValidator::escapeHtml($fParts[0]) . '</code>.');
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_filter_saved', ['kw' => InputValidator::escapeHtml($fParts[0])]));
                 return true;
 
             case 'stop':
@@ -617,13 +734,13 @@ final class CommandHandler
                     return true;
                 }
                 $this->automation->deleteFilter($targetChatId, $argString);
-                $this->api->sendMessage($chatId, '🗑️ Filter removed.');
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_filter_removed'));
                 return true;
 
             case 'filters':
                 $rows = $this->automation->listFilters($targetChatId);
                 $list = array_map(static fn(array $r): string => '• <code>' . InputValidator::escapeHtml((string) $r['trigger_keyword']) . '</code>', $rows);
-                $this->api->sendMessage($chatId, "⚡ <b>Active Filters (" . count($rows) . ")</b>\n" . ($list !== [] ? implode("\n", $list) : '-'));
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_filters_title', ['count' => count($rows)]) . "\n" . ($list !== [] ? implode("\n", $list) : '-'));
                 return true;
 
             case 'note':
@@ -633,11 +750,11 @@ final class CommandHandler
                 }
                 $nParts = preg_split('/\s+/', $argString, 2) ?: [];
                 if (count($nParts) < 2) {
-                    $this->api->sendMessage($chatId, 'Usage: <code>/note name content</code>');
+                    $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_note_usage'));
                     return true;
                 }
                 $this->automation->saveNote($targetChatId, $nParts[0], $nParts[1], $userId);
-                $this->api->sendMessage($chatId, '📝 Note <code>' . InputValidator::escapeHtml($nParts[0]) . '</code> saved.');
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_note_saved', ['name' => InputValidator::escapeHtml($nParts[0])]));
                 return true;
 
             case 'get':
@@ -654,13 +771,13 @@ final class CommandHandler
                     return true;
                 }
                 $this->automation->deleteNote($targetChatId, $argString);
-                $this->api->sendMessage($chatId, '🗑️ Note deleted.');
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_note_deleted'));
                 return true;
 
             case 'notes':
                 $rows = $this->automation->listNotes($targetChatId);
                 $list = array_map(static fn(array $r): string => '• <code>#' . InputValidator::escapeHtml((string) $r['note_name']) . '</code>', $rows);
-                $this->api->sendMessage($chatId, "📝 <b>Saved Notes (" . count($rows) . ")</b>\n" . ($list !== [] ? implode("\n", $list) : '-'));
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_notes_title', ['count' => count($rows)]) . "\n" . ($list !== [] ? implode("\n", $list) : '-'));
                 return true;
 
             case 'blocklist':
@@ -669,12 +786,12 @@ final class CommandHandler
                 }
                 if ($argString === '') {
                     $rows = $this->automation->listBlacklists($targetChatId);
-                    $list = array_map(static fn(array $r): string => '• <code>' . InputValidator::escapeHtml((string) $r['pattern']) . '</code> (' . $r['action_mode'] . ')', $rows);
-                    $this->api->sendMessage($chatId, "🚫 <b>Blacklisted Words</b>\n" . ($list !== [] ? implode("\n", $list) : '-'));
+                    $list = array_map(static fn(array $r): string => '• <code>' . InputValidator::escapeHtml((string) $r['pattern']) . '</code>', $rows);
+                    $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_blacklist_title') . "\n" . ($list !== [] ? implode("\n", $list) : '-'));
                     return true;
                 }
                 $this->automation->addBlacklist($targetChatId, $argString, $userId);
-                $this->api->sendMessage($chatId, '🚫 Added to blacklist: <code>' . InputValidator::escapeHtml($argString) . '</code>');
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_blacklist_added', ['word' => InputValidator::escapeHtml($argString)]));
                 return true;
 
             case 'rmblocklist':
@@ -682,7 +799,7 @@ final class CommandHandler
                     return true;
                 }
                 $this->automation->removeBlacklist($targetChatId, $argString);
-                $this->api->sendMessage($chatId, '✅ Removed from blacklist.');
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_blacklist_removed'));
                 return true;
 
             case 'forcejoin':
@@ -691,12 +808,13 @@ final class CommandHandler
                 }
                 $chRes = $this->api->getChat($argString);
                 if (empty($chRes['ok'])) {
-                    $this->api->sendMessage($chatId, '❌ Could not find channel or bot lacks access.');
+                    $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_forcejoin_err'));
                     return true;
                 }
                 $ch = $chRes['result'];
-                $this->channelGuard->addForceChannel($targetChatId, (int) $ch['id'], $ch['username'] ?? null, (string) ($ch['title'] ?? 'Channel'), $ch['invite_link'] ?? null);
-                $this->api->sendMessage($chatId, '📢 Force-Subscribe enabled for <b>' . InputValidator::escapeHtml((string) ($ch['title'] ?? $argString)) . '</b>.');
+                $chTitle = (string) ($ch['title'] ?? $argString);
+                $this->channelGuard->addForceChannel($targetChatId, (int) $ch['id'], $ch['username'] ?? null, $chTitle, $ch['invite_link'] ?? null);
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_forcejoin_ok', ['title' => InputValidator::escapeHtml($chTitle)]));
                 return true;
 
             case 'rmforcejoin':
@@ -704,7 +822,7 @@ final class CommandHandler
                     return true;
                 }
                 $this->channelGuard->removeForceChannel($targetChatId, (int) $argString);
-                $this->api->sendMessage($chatId, '✅ Force-Subscribe channel removed.');
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_forcejoin_removed'));
                 return true;
 
             case 'setfooter':
@@ -716,7 +834,7 @@ final class CommandHandler
                     'UPDATE channel_guards SET auto_footer_enabled = 1, footer_text = ? WHERE channel_id = ?',
                     [$argString, $targetChatId]
                 );
-                $this->api->sendMessage($chatId, '✅ Channel auto-footer configured.');
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_footer_saved'));
                 return true;
 
             case 'allowdomain':
@@ -730,11 +848,12 @@ final class CommandHandler
                     'allowchannel' => 'channel',
                     default => 'bot',
                 };
+                $cleanVal = ltrim(strtolower($argString), '@');
                 Connection::execute(
                     'INSERT IGNORE INTO chat_allowlist (chat_id, allow_type, allow_value, added_by) VALUES (?, ?, ?, ?)',
-                    [$targetChatId, $type, ltrim(strtolower($argString), '@'), $userId]
+                    [$targetChatId, $type, $cleanVal, $userId]
                 );
-                $this->api->sendMessage($chatId, "✅ Added to {$type} allowlist.");
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_allowlist_added', ['val' => InputValidator::escapeHtml($cleanVal)]));
                 return true;
 
             case 'promote':
@@ -745,7 +864,7 @@ final class CommandHandler
                 $targetId = $this->resolveTargetUserId($msg, $argString);
                 if ($targetId !== null) {
                     $this->api->promoteChatMember($targetChatId, $targetId, $cmd === 'promote');
-                    $this->api->sendMessage($chatId, $cmd === 'promote' ? '👑 User promoted.' : '⬇️ User demoted.');
+                    $this->api->sendMessage($chatId, $this->i18n->get($lang, $cmd === 'promote' ? 'cmd_promoted_ok' : 'cmd_demoted_ok'));
                 }
                 return true;
 
@@ -769,17 +888,18 @@ final class CommandHandler
                          ON DUPLICATE KEY UPDATE role = VALUES(role), is_whitelisted = VALUES(is_whitelisted)',
                         [$targetChatId, $targetId, $role, $wl]
                     );
-                    $this->api->sendMessage($chatId, "✅ Updated role to <b>{$role}</b> for <code>{$targetId}</code>.");
+                    $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_role_updated', ['user_id' => $targetId]));
                 }
                 return true;
 
             case 'modlist':
             case 'admins':
                 $res = $this->api->getChatAdministrators($targetChatId);
-                $lines = ["👑 <b>Group Administrators</b>"];
+                $lines = [$this->i18n->get($lang, 'cmd_admins_title')];
                 foreach (($res['result'] ?? []) as $adm) {
                     $u = $adm['user'] ?? [];
-                    $lines[] = '• ' . InputValidator::userMention((int) ($u['id'] ?? 0), (string) ($u['first_name'] ?? 'Admin'));
+                    $uid = (int) ($u['id'] ?? 0);
+                    $lines[] = '• ' . InputValidator::userMention($uid, (string) ($u['first_name'] ?? (string) $uid));
                 }
                 $this->api->sendMessage($chatId, implode("\n", $lines));
                 return true;
@@ -800,7 +920,7 @@ final class CommandHandler
                 }
                 if (isset($msg['reply_to_message']['message_id'])) {
                     $cnt = $this->moderation->purgeRange($targetChatId, (int) $msg['reply_to_message']['message_id'], $messageId);
-                    $this->api->sendMessage($chatId, "🧹 Purged <b>{$cnt}</b> messages.");
+                    $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_purged_ok', ['count' => $cnt]));
                 }
                 return true;
 
@@ -834,7 +954,7 @@ final class CommandHandler
                 }
                 $res = $this->api->exportChatInviteLink($targetChatId);
                 if (!empty($res['result'])) {
-                    $this->api->sendMessage($chatId, '🔗 <b>Invite Link:</b> ' . InputValidator::escapeHtml((string) $res['result']));
+                    $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_invite_link', ['link' => InputValidator::escapeHtml((string) $res['result'])]));
                 }
                 return true;
 
@@ -847,13 +967,14 @@ final class CommandHandler
                     $q = array_shift($chunks);
                     $this->api->sendPoll($targetChatId, $q, array_slice($chunks, 0, 10));
                 } else {
-                    $this->api->sendMessage($chatId, 'Usage: <code>/poll Question | Option 1 | Option 2</code>');
+                    $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_poll_usage'));
                 }
                 return true;
 
             case 'afk':
                 $this->automation->setAfk($userId, $argString);
-                $this->api->sendMessage($chatId, '💤 ' . InputValidator::userMention($userId, (string) ($msg['from']['first_name'] ?? 'User')) . ' is now AFK.');
+                $mention = InputValidator::userMention($userId, (string) ($msg['from']['first_name'] ?? (string) $userId));
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_afk_set', ['user' => $mention]));
                 return true;
 
             case 'top':
@@ -865,10 +986,11 @@ final class CommandHandler
                      WHERE m.chat_id = ? ORDER BY {$order} LIMIT 10",
                     [$targetChatId]
                 );
-                $lines = [$cmd === 'toprep' ? '🏅 <b>Top Reputation</b>' : '🏆 <b>Top Active Members</b>'];
+                $lines = [$this->i18n->get($lang, $cmd === 'toprep' ? 'cmd_top_rep' : 'cmd_top_xp')];
                 foreach ($rows as $i => $r) {
-                    $lines[] = ($i + 1) . '. ' . InputValidator::userMention((int) $r['user_id'], (string) ($r['first_name'] ?? 'User'))
-                        . " — Lv.{$r['level']} ({$r['xp']} XP | {$r['reputation']} Rep)";
+                    $uid = (int) $r['user_id'];
+                    $lines[] = ($i + 1) . '. ' . InputValidator::userMention($uid, (string) ($r['first_name'] ?? (string) $uid))
+                        . " — {$r['level']} ({$r['xp']} | {$r['reputation']})";
                 }
                 $this->api->sendMessage($chatId, implode("\n", $lines));
                 return true;
@@ -877,7 +999,7 @@ final class CommandHandler
                 $targetUserId = isset($msg['reply_to_message']['from']['id']) ? (int) $msg['reply_to_message']['from']['id'] : null;
                 $targetMsgId = isset($msg['reply_to_message']['message_id']) ? (int) $msg['reply_to_message']['message_id'] : null;
                 $ticketId = $this->automation->createTicket($targetChatId, $userId, $targetUserId, $targetMsgId, $argString);
-                $this->api->sendMessage($chatId, "🎫 Report Ticket <b>#{$ticketId}</b> submitted to admins.");
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_ticket_submitted', ['ticket' => $ticketId]));
                 return true;
 
             case 'newfed':
@@ -885,7 +1007,7 @@ final class CommandHandler
                     return true;
                 }
                 $fedId = $this->federation->createFederation($argString, $userId);
-                $this->api->sendMessage($chatId, "🌐 Federation created!\nID: <code>{$fedId}</code>");
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_fed_created', ['fed_id' => $fedId]));
                 return true;
 
             case 'joinfed':
@@ -893,7 +1015,7 @@ final class CommandHandler
                     return true;
                 }
                 $ok = $this->federation->joinFederation($targetChatId, $argString);
-                $this->api->sendMessage($chatId, $ok ? '🌐 Group joined federation.' : '❌ Federation not found.');
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, $ok ? 'cmd_fed_joined' : 'cmd_fed_not_found'));
                 return true;
 
             case 'leavefed':
@@ -901,31 +1023,31 @@ final class CommandHandler
                     return true;
                 }
                 $this->federation->leaveFederation($targetChatId);
-                $this->api->sendMessage($chatId, '🌐 Left federation.');
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_fed_left'));
                 return true;
 
             case 'fban':
             case 'unfban':
                 $fedId = $this->federation->getChatFederationId($targetChatId);
                 if ($fedId === null || !$this->federation->isFedAdmin($fedId, $userId)) {
-                    $this->api->sendMessage($chatId, '❌ You are not a Federation Admin for this chat.');
+                    $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_not_fed_admin'));
                     return true;
                 }
                 $targetId = $this->resolveTargetUserId($msg, $argString);
                 if ($targetId !== null) {
                     if ($cmd === 'fban') {
                         $cnt = $this->federation->fedBan($fedId, $targetId, $userId, $this->stripTargetToken($argString));
-                        $this->api->sendMessage($chatId, "🌐 Federation Banned <code>{$targetId}</code> across <b>{$cnt}</b> chats.");
+                        $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_fban_ok', ['user_id' => $targetId, 'count' => $cnt]));
                     } else {
                         $cnt = $this->federation->fedUnban($fedId, $targetId);
-                        $this->api->sendMessage($chatId, "🌐 Federation Unbanned <code>{$targetId}</code> across <b>{$cnt}</b> chats.");
+                        $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_unfban_ok', ['user_id' => $targetId, 'count' => $cnt]));
                     }
                 }
                 return true;
 
             case 'fedinfo':
                 $fedId = $argString !== '' ? $argString : ($this->federation->getChatFederationId($targetChatId) ?? '');
-                $this->api->sendMessage($chatId, $fedId !== '' ? $this->federation->formatFedInfo($fedId) : 'No federation linked.');
+                $this->api->sendMessage($chatId, $fedId !== '' ? $this->federation->formatFedInfo($fedId, $this->i18n, $lang) : $this->i18n->get($lang, 'cmd_fed_none'));
                 return true;
 
             case 'gban':
@@ -937,22 +1059,68 @@ final class CommandHandler
                 if ($targetId !== null) {
                     if ($cmd === 'gban') {
                         $this->moderation->globalBan($targetId, $userId, $this->stripTargetToken($argString));
-                        $this->api->sendMessage($chatId, "🌐 Global Ban enforced on <code>{$targetId}</code>.");
+                        $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_gban_ok', ['user_id' => $targetId]));
                     } else {
                         $this->moderation->globalUnban($targetId);
-                        $this->api->sendMessage($chatId, "✅ Global Ban lifted on <code>{$targetId}</code>.");
+                        $this->api->sendMessage($chatId, $this->i18n->get($lang, 'cmd_ungban_ok', ['user_id' => $targetId]));
                     }
+                }
+                return true;
+
+            case 'addinteract':
+                if (!$this->requireAdmin($chatId, $targetChatId, $userId, $lang) || $this->autoInteraction === null) {
+                    return true;
+                }
+                $tokens = preg_split('/\s+/', trim($argString), 2) ?: [];
+                $first = strtolower($tokens[0] ?? '');
+                $targetSender = 'all';
+                $payloadRaw = $argString;
+                if (in_array($first, ['users', 'admins', 'all'], true) && isset($tokens[1])) {
+                    $targetSender = $first;
+                    $payloadRaw = $tokens[1];
+                }
+                $parsedRule = $this->autoInteraction->parseRulePayload($payloadRaw);
+                if ($parsedRule === null) {
+                    $this->api->sendMessage($chatId, $this->i18n->get($lang, 'ai_bad_format'));
+                    return true;
+                }
+                $rid = $this->autoInteraction->addRule($targetChatId, $targetSender, $parsedRule['trigger'], $parsedRule['reply'], $userId);
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'ai_rule_added', [
+                    'id' => $rid,
+                    'target' => $this->i18n->get($lang, 'ai_target_' . $targetSender),
+                ]));
+                return true;
+
+            case 'interacts':
+                if (!$this->requireAdmin($chatId, $targetChatId, $userId, $lang)) {
+                    return true;
+                }
+                $msgRes = $this->api->sendMessage($chatId, $this->i18n->get($lang, 'loading_text'));
+                $mid = (int) ($msgRes['result']['message_id'] ?? 0);
+                if ($mid > 0) {
+                    $this->adminPanel->renderAutoInteractionMenu($chatId, $targetChatId, $mid);
+                }
+                return true;
+
+            case 'delinteract':
+                if (!$this->requireAdmin($chatId, $targetChatId, $userId, $lang) || $this->autoInteraction === null) {
+                    return true;
+                }
+                $rid = (int) $argString;
+                if ($rid > 0) {
+                    $this->autoInteraction->deleteRule($targetChatId, $rid);
+                    $this->api->sendMessage($chatId, $this->i18n->get($lang, 'ai_rule_deleted'));
                 }
                 return true;
 
             case 'forget':
                 Connection::transaction(static function () use ($userId): void {
-                    Connection::execute('UPDATE users SET username = NULL, first_name = "Deleted", last_name = NULL, afk_reason = NULL WHERE user_id = ?', [$userId]);
+                    Connection::execute('UPDATE users SET username = NULL, first_name = "-", last_name = NULL, afk_reason = NULL WHERE user_id = ?', [$userId]);
                     Connection::execute('DELETE FROM admin_connections WHERE user_id = ?', [$userId]);
                     Connection::execute('DELETE FROM flood_counters WHERE user_id = ?', [$userId]);
                     Connection::execute('DELETE FROM captcha_challenges WHERE user_id = ?', [$userId]);
                 });
-                $this->api->sendMessage($chatId, '🗑️ Your personal profile cache has been erased.');
+                $this->api->sendMessage($chatId, $this->i18n->get($lang, 'user_cache_erased'));
                 return true;
         }
 

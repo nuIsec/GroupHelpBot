@@ -10,6 +10,7 @@ use AegisGuard\Bot\I18n\Translator;
 use AegisGuard\Bot\Security\InputValidator;
 use AegisGuard\Bot\Security\PermissionService;
 use AegisGuard\Bot\Services\AdminRestrictionService;
+use AegisGuard\Bot\Services\AutoInteractionService;
 use AegisGuard\Bot\Services\CaptchaService;
 use AegisGuard\Bot\Services\ChannelGuardService;
 use AegisGuard\Bot\Services\ChatSettingsService;
@@ -18,7 +19,8 @@ use AegisGuard\Bot\Telegram\ApiClient;
 use AegisGuard\Bot\Telegram\Update;
 
 /**
- * Dispatches all Transparent Inline Button (callback_query) interactions.
+ * Dispatches all Transparent Inline Button (callback_query) interactions
+ * with pure 8-language responses, role checks, and photo-message safe handling.
  */
 final class CallbackHandler
 {
@@ -31,7 +33,8 @@ final class CallbackHandler
         private readonly ChannelGuardService $channelGuard,
         private readonly AdminRestrictionService $adminRestrict,
         private readonly AdminPanelHandler $adminPanel,
-        private readonly Translator $i18n
+        private readonly Translator $i18n,
+        private readonly ?AutoInteractionService $autoInteraction = null
     ) {
     }
 
@@ -49,6 +52,7 @@ final class CallbackHandler
         $message = $cb['message'] ?? [];
         $displayChatId = (int) ($message['chat']['id'] ?? 0);
         $messageId = (int) ($message['message_id'] ?? 0);
+        $isPhoto = !empty($message['photo']);
 
         if ($clickerId > 0) {
             $this->settings->ensureUser($clicker);
@@ -109,8 +113,18 @@ final class CallbackHandler
             return;
         }
 
+        if ($ns === 'usr') {
+            $this->handleUserCallback($callbackId, $parts, $clicker, $clickerId, $displayChatId, $messageId, $isPhoto);
+            return;
+        }
+
+        if ($ns === 'botcfg') {
+            $this->handleBotConfigCallback($callbackId, $parts, $clickerId, $displayChatId, $messageId, $isPhoto);
+            return;
+        }
+
         if ($ns === 'adm') {
-            $this->handleAdminCallback($callbackId, $parts, $clickerId, $displayChatId, $messageId);
+            $this->handleAdminCallback($callbackId, $parts, $clickerId, $displayChatId, $messageId, $isPhoto);
             return;
         }
 
@@ -118,7 +132,7 @@ final class CallbackHandler
             $lang = $this->settings->getChatLanguage($displayChatId);
             $section = $parts[1] ?? 'main';
             $this->api->answerCallbackQuery($callbackId);
-            $this->sendHelpSection($displayChatId, $messageId, $lang, $section);
+            $this->sendHelpSection($displayChatId, $messageId, $lang, $section, $isPhoto);
             return;
         }
 
@@ -142,23 +156,183 @@ final class CallbackHandler
 
         if ($action === 'unwarn') {
             $remaining = $this->moderation->removeLastWarn($chatId, $targetId, $clickerId);
-            $this->api->answerCallbackQuery($callbackId, "Warn removed ({$remaining} left)", false);
-            $this->api->editMessageText($displayChatId, $messageId, "✅ Warning removed for <code>{$targetId}</code> (remaining: {$remaining}).");
+            $this->api->answerCallbackQuery($callbackId, $this->i18n->get($lang, 'toast_warn_removed', ['left' => $remaining]), false);
+            $this->api->editMessageText($displayChatId, $messageId, $this->i18n->get($lang, 'msg_warn_removed', [
+                'user_id' => $targetId,
+                'left' => $remaining,
+            ]));
         } elseif ($action === 'ban') {
-            $this->moderation->banUser($chatId, $targetId, $clickerId, 'Admin inline action');
-            $this->api->answerCallbackQuery($callbackId, 'User banned', false);
+            $this->moderation->banUser($chatId, $targetId, $clickerId, '');
+            $this->api->answerCallbackQuery($callbackId, $this->i18n->get($lang, 'toast_user_banned'), false);
         } elseif ($action === 'unmute') {
             $this->moderation->unmuteUser($chatId, $targetId, $clickerId);
-            $this->api->answerCallbackQuery($callbackId, 'User unmuted', false);
-            $this->api->editMessageText($displayChatId, $messageId, "🔊 User <code>{$targetId}</code> unmuted.");
+            $this->api->answerCallbackQuery($callbackId, $this->i18n->get($lang, 'toast_user_unmuted'), false);
+            $this->api->editMessageText($displayChatId, $messageId, $this->i18n->get($lang, 'msg_user_unmuted', ['user_id' => $targetId]));
+        }
+    }
+
+    /**
+     * @param list<string> $parts
+     * @param array<string, mixed> $clicker
+     */
+    private function handleUserCallback(
+        string $callbackId,
+        array $parts,
+        array $clicker,
+        int $clickerId,
+        int $displayChatId,
+        int $messageId,
+        bool $isPhoto
+    ): void {
+        $action = $parts[1] ?? '';
+        $lang = $this->settings->getChatLanguage($displayChatId);
+
+        switch ($action) {
+            case 'start':
+                $this->api->answerCallbackQuery($callbackId);
+                $this->adminPanel->renderStartScreen($displayChatId, $clicker, $messageId, $isPhoto);
+                return;
+
+            case 'panel':
+                $this->api->answerCallbackQuery($callbackId);
+                $this->adminPanel->renderUserControlPanel($displayChatId, $clickerId, $clicker, $messageId, $isPhoto);
+                return;
+
+            case 'chats':
+                $this->api->answerCallbackQuery($callbackId);
+                $this->adminPanel->renderUserManagedChats($displayChatId, $clickerId, $messageId, $isPhoto);
+                return;
+
+            case 'lang':
+                $targetChatId = (int) ($parts[2] ?? $displayChatId);
+                $this->api->answerCallbackQuery($callbackId);
+                $this->adminPanel->renderUserLanguageMenu($displayChatId, $targetChatId, $messageId, $isPhoto);
+                return;
+
+            case 'setlang':
+                $targetChatId = (int) ($parts[2] ?? $displayChatId);
+                $code = $this->i18n->normalizeLang((string) ($parts[3] ?? 'en'));
+                $this->settings->setChatLanguage($targetChatId, $code);
+                if ($targetChatId !== $clickerId) {
+                    $this->settings->setChatLanguage($clickerId, $code);
+                }
+                $langName = $this->i18n->localizedLanguageName($code, $code);
+                $this->api->answerCallbackQuery($callbackId, '🌐 ' . $langName, false);
+                $this->adminPanel->renderStartScreen($displayChatId, $clicker, $messageId, $isPhoto);
+                return;
+
+            case 'forget':
+                Connection::transaction(static function () use ($clickerId): void {
+                    Connection::execute('UPDATE users SET username = NULL, first_name = "-", last_name = NULL, afk_reason = NULL WHERE user_id = ?', [$clickerId]);
+                    Connection::execute('DELETE FROM admin_connections WHERE user_id = ?', [$clickerId]);
+                    Connection::execute('DELETE FROM flood_counters WHERE user_id = ?', [$clickerId]);
+                    Connection::execute('DELETE FROM captcha_challenges WHERE user_id = ?', [$clickerId]);
+                });
+                $this->api->answerCallbackQuery($callbackId, $this->i18n->get($lang, 'user_cache_erased'), true);
+                return;
+
+            default:
+                $this->api->answerCallbackQuery($callbackId);
+                return;
+        }
+    }
+
+    /**
+     * Global Bot Configuration Callbacks — strictly Bot Administrator only.
+     *
+     * @param list<string> $parts
+     */
+    private function handleBotConfigCallback(
+        string $callbackId,
+        array $parts,
+        int $clickerId,
+        int $displayChatId,
+        int $messageId,
+        bool $isPhoto
+    ): void {
+        $lang = $this->settings->getChatLanguage($displayChatId);
+        if (!$this->permissions->isSudo($clickerId)) {
+            $this->api->answerCallbackQuery($callbackId, $this->i18n->get($lang, 'err_bot_admin_only'), true);
+            return;
+        }
+
+        $action = $parts[1] ?? 'menu';
+
+        switch ($action) {
+            case 'menu':
+                $this->api->answerCallbackQuery($callbackId);
+                $this->adminPanel->renderBotSettingsMenu($displayChatId, $clickerId, $messageId, $isPhoto);
+                return;
+
+            case 'name':
+                $this->api->answerCallbackQuery($callbackId);
+                Connection::execute(
+                    'INSERT INTO admin_connections (user_id, connected_chat_id, active_menu, pending_input_action) VALUES (?, ?, "botcfg", "bot_name")
+                     ON DUPLICATE KEY UPDATE active_menu = "botcfg", pending_input_action = "bot_name"',
+                    [$clickerId, $displayChatId]
+                );
+                $this->api->sendMessage($displayChatId, $this->i18n->get($lang, 'bot_name_prompt'));
+                return;
+
+            case 'lang':
+                $this->api->answerCallbackQuery($callbackId);
+                $this->adminPanel->renderBotDefaultLangMenu($displayChatId, $clickerId, $messageId);
+                return;
+
+            case 'setlang':
+                $code = $this->i18n->normalizeLang((string) ($parts[2] ?? 'en'));
+                $this->settings->setBotState('bot_default_lang', $code);
+                $langName = $this->i18n->localizedLanguageName($lang, $code);
+                $this->api->answerCallbackQuery($callbackId, $this->i18n->get($lang, 'bot_default_lang_updated', ['lang' => $langName]), false);
+                $this->adminPanel->renderBotDefaultLangMenu($displayChatId, $clickerId, $messageId);
+                return;
+
+            case 'icon':
+                $this->api->answerCallbackQuery($callbackId);
+                Connection::execute(
+                    'INSERT INTO admin_connections (user_id, connected_chat_id, active_menu, pending_input_action) VALUES (?, ?, "botcfg", "bot_icon")
+                     ON DUPLICATE KEY UPDATE active_menu = "botcfg", pending_input_action = "bot_icon"',
+                    [$clickerId, $displayChatId]
+                );
+                $this->api->sendMessage($displayChatId, $this->i18n->get($lang, 'bot_icon_prompt'));
+                return;
+
+            case 'syncicon':
+                $this->settings->setBotState('bot_icon_enabled', '1');
+                $fileId = $this->settings->getBotIconFileId($this->api, true);
+                if ($fileId !== null) {
+                    $this->api->answerCallbackQuery($callbackId, $this->i18n->get($lang, 'bot_icon_synced'), true);
+                } else {
+                    $this->api->answerCallbackQuery($callbackId, $this->i18n->get($lang, 'bot_icon_missing'), true);
+                }
+                $this->adminPanel->renderBotSettingsMenu($displayChatId, $clickerId, $messageId, $isPhoto);
+                return;
+
+            case 'togicon':
+                $next = !$this->settings->isBotIconEnabled();
+                $this->settings->setBotState('bot_icon_enabled', $next ? '1' : '0');
+                $stateStr = $this->i18n->get($lang, $next ? 'status_on' : 'status_off');
+                $this->api->answerCallbackQuery($callbackId, $this->i18n->get($lang, 'bot_icon_toggled', ['state' => $stateStr]), false);
+                $this->adminPanel->renderBotSettingsMenu($displayChatId, $clickerId, $messageId, $isPhoto);
+                return;
+
+            default:
+                $this->api->answerCallbackQuery($callbackId);
+                return;
         }
     }
 
     /**
      * @param list<string> $parts
      */
-    private function handleAdminCallback(string $callbackId, array $parts, int $clickerId, int $displayChatId, int $messageId): void
-    {
+    private function handleAdminCallback(
+        string $callbackId,
+        array $parts,
+        int $clickerId,
+        int $displayChatId,
+        int $messageId,
+        bool $isPhoto
+    ): void {
         $action = $parts[1] ?? '';
 
         if ($action === 'close') {
@@ -171,7 +345,7 @@ final class CallbackHandler
 
         if ($action === 'select_chat') {
             $this->api->answerCallbackQuery($callbackId);
-            $this->adminPanel->showManagedChatSelector($displayChatId, $clickerId, $messageId);
+            $this->adminPanel->showManagedChatSelector($displayChatId, $clickerId, $messageId, $isPhoto);
             return;
         }
 
@@ -183,37 +357,55 @@ final class CallbackHandler
             return;
         }
 
-        // Handle self-registration callback directly
         if ($action === 'regself') {
             $role = $this->permissions->isChatCreator($targetChatId, $clickerId) ? 'creator' : 'admin';
-            $this->adminRestrict->registerAdmin($targetChatId, $clickerId, $clickerId, $role, 'Self-registered via /admin');
+            $this->adminRestrict->registerAdmin($targetChatId, $clickerId, $clickerId, $role, '');
             $this->api->answerCallbackQuery($callbackId, $this->i18n->get($lang, 'admin_reg_done'), false);
-            $this->adminPanel->renderMainMenu($displayChatId, $targetChatId, $messageId);
+            $this->adminPanel->renderMainMenu($displayChatId, $targetChatId, $messageId, $clickerId, $isPhoto);
             return;
         }
 
-        // Enforce mandatory admin registration on all other panel actions
         if ($this->adminRestrict->requiresRegistration($targetChatId) && !$this->adminRestrict->isAdminRegistered($targetChatId, $clickerId)) {
             $this->api->answerCallbackQuery($callbackId, $this->i18n->get($lang, 'admin_reg_toast'), true);
-            $this->adminPanel->renderMandatoryRegistrationScreen($displayChatId, $targetChatId, $clickerId, $messageId);
+            $this->adminPanel->renderMandatoryRegistrationScreen($displayChatId, $targetChatId, $clickerId, $messageId, $isPhoto);
             return;
         }
 
         switch ($action) {
             case 'main':
                 $this->api->answerCallbackQuery($callbackId);
-                $this->adminPanel->renderMainMenu($displayChatId, $targetChatId, $messageId);
+                $this->adminPanel->renderMainMenu($displayChatId, $targetChatId, $messageId, $clickerId, $isPhoto);
+                break;
+
+            case 'sec':
+                $this->api->answerCallbackQuery($callbackId);
+                $sectionKey = (string) ($parts[3] ?? 'profanity');
+                $this->adminPanel->renderSectionMenu($displayChatId, $targetChatId, $sectionKey, $messageId, $clickerId);
+                break;
+
+            case 'stog':
+                $sectionKey = (string) ($parts[3] ?? 'profanity');
+                $featureKey = FeatureRegistry::featureKeyByGlobalIndex((string) ($parts[4] ?? '0'));
+                if ($featureKey !== '' && FeatureRegistry::exists($featureKey)) {
+                    $next = $this->settings->toggleFeature($targetChatId, $featureKey, $clickerId);
+                    $label = $this->i18n->featureLabel($lang, $featureKey);
+                    $this->api->answerCallbackQuery($callbackId, $this->i18n->get($lang, $next ? 'toast_toggled_on' : 'toast_toggled_off', ['name' => $label]), false);
+                } else {
+                    $this->api->answerCallbackQuery($callbackId);
+                }
+                $this->adminPanel->renderSectionMenu($displayChatId, $targetChatId, $sectionKey, $messageId, $clickerId);
                 break;
 
             case 'mtog':
                 $featureKey = FeatureRegistry::featureKeyByGlobalIndex((string) ($parts[3] ?? '0'));
                 if ($featureKey !== '' && FeatureRegistry::exists($featureKey)) {
                     $next = $this->settings->toggleFeature($targetChatId, $featureKey, $clickerId);
-                    $this->api->answerCallbackQuery($callbackId, ($next ? '✅ ON: ' : '❌ OFF: ') . $featureKey, false);
+                    $label = $this->i18n->featureLabel($lang, $featureKey);
+                    $this->api->answerCallbackQuery($callbackId, $this->i18n->get($lang, $next ? 'toast_toggled_on' : 'toast_toggled_off', ['name' => $label]), false);
                 } else {
                     $this->api->answerCallbackQuery($callbackId);
                 }
-                $this->adminPanel->renderMainMenu($displayChatId, $targetChatId, $messageId);
+                $this->adminPanel->renderMainMenu($displayChatId, $targetChatId, $messageId, $clickerId, $isPhoto);
                 break;
 
             case 'admrest':
@@ -226,10 +418,11 @@ final class CallbackHandler
                 $durSec = (int) ($parts[4] ?? 0);
                 if ($durSec <= 0) {
                     $this->adminRestrict->unrestrictAdminMessages($targetChatId, $targetAdminId, $clickerId);
-                    $this->api->answerCallbackQuery($callbackId, '🔊 Admin unrestricted', false);
+                    $this->api->answerCallbackQuery($callbackId, $this->i18n->get($lang, 'toast_admin_unrestricted'), false);
                 } else {
-                    $res = $this->adminRestrict->restrictAdminMessages($targetChatId, $targetAdminId, $durSec, $clickerId, 'Admin panel restriction');
-                    $this->api->answerCallbackQuery($callbackId, !empty($res['ok']) ? '🔇 Admin message lock applied' : '⛔ Cannot restrict Creator', !empty($res['ok']) ? false : true);
+                    $res = $this->adminRestrict->restrictAdminMessages($targetChatId, $targetAdminId, $durSec, $clickerId, '');
+                    $toast = !empty($res['ok']) ? $this->i18n->get($lang, 'toast_admin_restricted') : $this->i18n->get($lang, 'err_cannot_restrict_creator');
+                    $this->api->answerCallbackQuery($callbackId, $toast, empty($res['ok']));
                 }
                 $this->adminPanel->renderAdminRestrictionMenu($displayChatId, $targetChatId, $messageId);
                 break;
@@ -241,18 +434,19 @@ final class CallbackHandler
 
             case 'regtog':
                 $next = $this->settings->toggleFeature($targetChatId, 'mandatory_admin_registration', $clickerId);
-                $this->api->answerCallbackQuery($callbackId, 'Mandatory Reg: ' . ($next ? 'ON' : 'OFF'), false);
+                $state = $this->i18n->get($lang, $next ? 'status_on' : 'status_off');
+                $this->api->answerCallbackQuery($callbackId, $this->i18n->get($lang, 'toast_reg_toggled', ['state' => $state]), false);
                 $this->adminPanel->renderAdminRegistrationMenu($displayChatId, $targetChatId, $messageId);
                 break;
 
             case 'regrev':
                 $targetAdminId = (int) ($parts[3] ?? 0);
                 if (!$this->permissions->isChatCreator($targetChatId, $clickerId) && !$this->permissions->isSudo($clickerId)) {
-                    $this->api->answerCallbackQuery($callbackId, '⛔ Only Chat Creator can revoke registered admins.', true);
+                    $this->api->answerCallbackQuery($callbackId, $this->i18n->get($lang, 'err_creator_only'), true);
                     return;
                 }
                 $this->adminRestrict->revokeAssignedAdmin($targetChatId, $targetAdminId, $clickerId);
-                $this->api->answerCallbackQuery($callbackId, '❌ Admin registration revoked', false);
+                $this->api->answerCallbackQuery($callbackId, $this->i18n->get($lang, 'toast_admin_revoked'), false);
                 $this->adminPanel->renderAdminRegistrationMenu($displayChatId, $targetChatId, $messageId);
                 break;
 
@@ -266,10 +460,10 @@ final class CallbackHandler
                 $targetUid = (int) ($parts[4] ?? 0);
                 if ($subAct === 'unban') {
                     $this->moderation->unbanUser($targetChatId, $targetUid, $clickerId, true);
-                    $this->api->answerCallbackQuery($callbackId, '🔓 User unbanned', false);
+                    $this->api->answerCallbackQuery($callbackId, $this->i18n->get($lang, 'toast_unbanned'), false);
                 } else {
                     $this->moderation->unmuteUser($targetChatId, $targetUid, $clickerId, true);
-                    $this->api->answerCallbackQuery($callbackId, '🔊 User unmuted', false);
+                    $this->api->answerCallbackQuery($callbackId, $this->i18n->get($lang, 'toast_unmuted'), false);
                 }
                 $this->adminPanel->renderBlockUnblockMenu($displayChatId, $targetChatId, $messageId);
                 break;
@@ -293,7 +487,8 @@ final class CallbackHandler
                 $featureKey = FeatureRegistry::featureKeyByIndex($catKey, (string) ($parts[5] ?? '0'));
                 if ($featureKey !== '' && FeatureRegistry::exists($featureKey)) {
                     $next = $this->settings->toggleFeature($targetChatId, $featureKey, $clickerId);
-                    $this->api->answerCallbackQuery($callbackId, ($next ? '✅ ON: ' : '❌ OFF: ') . $featureKey, false);
+                    $label = $this->i18n->featureLabel($lang, $featureKey);
+                    $this->api->answerCallbackQuery($callbackId, $this->i18n->get($lang, $next ? 'toast_toggled_on' : 'toast_toggled_off', ['name' => $label]), false);
                 } else {
                     $this->api->answerCallbackQuery($callbackId);
                 }
@@ -323,7 +518,7 @@ final class CallbackHandler
                 $code = $this->i18n->normalizeLang((string) ($parts[3] ?? 'en'));
                 $this->settings->setChatLanguage($targetChatId, $code);
                 $this->settings->logAudit($targetChatId, $clickerId, 'lang_changed', ['lang' => $code]);
-                $this->api->answerCallbackQuery($callbackId, '🌐 ' . Translator::LANGUAGES[$code]['name'], false);
+                $this->api->answerCallbackQuery($callbackId, '🌐 ' . $this->i18n->localizedLanguageName($code, $code), false);
                 $this->adminPanel->renderLanguageMenu($displayChatId, $targetChatId, $messageId);
                 break;
 
@@ -387,6 +582,44 @@ final class CallbackHandler
                 $this->adminPanel->renderChannelGuardMenu($displayChatId, $targetChatId, $messageId);
                 break;
 
+            case 'ai':
+                $this->api->answerCallbackQuery($callbackId);
+                $this->adminPanel->renderAutoInteractionMenu($displayChatId, $targetChatId, $messageId);
+                break;
+
+            case 'aiadd':
+                $targetSender = (string) ($parts[3] ?? 'all');
+                if (!in_array($targetSender, ['users', 'admins', 'all'], true)) {
+                    $targetSender = 'all';
+                }
+                $this->api->answerCallbackQuery($callbackId);
+                $pendingKey = "ai_add:{$targetChatId}:{$targetSender}";
+                Connection::execute(
+                    'INSERT INTO admin_connections (user_id, connected_chat_id, active_menu, pending_input_action) VALUES (?, ?, "ai", ?)
+                     ON DUPLICATE KEY UPDATE connected_chat_id = VALUES(connected_chat_id), active_menu = "ai", pending_input_action = VALUES(pending_input_action)',
+                    [$clickerId, $targetChatId, $pendingKey]
+                );
+                $this->api->sendMessage($displayChatId, $this->i18n->get($lang, 'ai_add_prompt'));
+                break;
+
+            case 'aitog':
+                $ruleId = (int) ($parts[3] ?? 0);
+                if ($this->autoInteraction !== null && $ruleId > 0) {
+                    $this->autoInteraction->toggleRule($targetChatId, $ruleId);
+                }
+                $this->api->answerCallbackQuery($callbackId, $this->i18n->get($lang, 'ai_rule_toggled'), false);
+                $this->adminPanel->renderAutoInteractionMenu($displayChatId, $targetChatId, $messageId);
+                break;
+
+            case 'aidel':
+                $ruleId = (int) ($parts[3] ?? 0);
+                if ($this->autoInteraction !== null && $ruleId > 0) {
+                    $this->autoInteraction->deleteRule($targetChatId, $ruleId);
+                }
+                $this->api->answerCallbackQuery($callbackId, $this->i18n->get($lang, 'ai_rule_deleted'), false);
+                $this->adminPanel->renderAutoInteractionMenu($displayChatId, $targetChatId, $messageId);
+                break;
+
             case 'presets':
                 $this->api->answerCallbackQuery($callbackId);
                 $this->adminPanel->renderPresetsMenu($displayChatId, $targetChatId, $messageId);
@@ -397,8 +630,8 @@ final class CallbackHandler
                 if (in_array($preset, ['strict', 'balanced', 'relaxed'], true)) {
                     $this->settings->applySecurityPreset($targetChatId, $preset, $clickerId);
                 }
-                $this->api->answerCallbackQuery($callbackId, '⚡ Preset: ' . ucfirst($preset), false);
-                $this->adminPanel->renderMainMenu($displayChatId, $targetChatId, $messageId);
+                $this->api->answerCallbackQuery($callbackId, $this->i18n->get($lang, 'toast_preset_applied'), false);
+                $this->adminPanel->renderMainMenu($displayChatId, $targetChatId, $messageId, $clickerId, $isPhoto);
                 break;
 
             case 'stats':
@@ -408,7 +641,7 @@ final class CallbackHandler
         }
     }
 
-    private function sendHelpSection(int $chatId, int $messageId, string $lang, string $section): void
+    private function sendHelpSection(int $chatId, int $messageId, string $lang, string $section, bool $isPhoto = false): void
     {
         $text = match ($section) {
             'mod' => $this->i18n->get($lang, 'help_mod'),
@@ -418,19 +651,24 @@ final class CallbackHandler
             default => $this->i18n->get($lang, 'help_overview', ['total' => FeatureRegistry::countTotal()]),
         };
 
-        $keyboard = [
-            [
-                ['text' => '⚖️ Moderation', 'callback_data' => 'help:mod'],
-                ['text' => '🔒 Locks & Anti-Spam', 'callback_data' => 'help:locks'],
-            ],
-            [
-                ['text' => '📡 Channel Guard', 'callback_data' => 'help:channel'],
-                ['text' => '🌐 Federations', 'callback_data' => 'help:fed'],
-            ],
-            [
+        $keyboard = array_merge(
+            InputValidator::layoutButtons([
+                ['text' => '⚖️ ' . $this->i18n->get($lang, 'help_btn_mod'), 'callback_data' => 'help:mod'],
+                ['text' => '🔒 ' . $this->i18n->get($lang, 'help_btn_locks'), 'callback_data' => 'help:locks'],
+                ['text' => '📡 ' . $this->i18n->get($lang, 'help_btn_channel'), 'callback_data' => 'help:channel'],
+                ['text' => '🌐 ' . $this->i18n->get($lang, 'help_btn_fed'), 'callback_data' => 'help:fed'],
+            ]),
+            InputValidator::layoutRow([
+                ['text' => '🔙 ' . $this->i18n->get($lang, 'btn_back'), 'callback_data' => 'usr:start'],
                 ['text' => '✖️ ' . $this->i18n->get($lang, 'btn_close'), 'callback_data' => 'adm:close'],
-            ],
-        ];
+            ])
+        );
+
+        if ($isPhoto && $messageId > 0) {
+            $this->api->deleteMessage($chatId, $messageId);
+            $this->api->sendMessage($chatId, $text, $keyboard);
+            return;
+        }
 
         $this->api->editMessageText($chatId, $messageId, $text, $keyboard);
     }

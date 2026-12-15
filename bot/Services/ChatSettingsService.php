@@ -7,9 +7,12 @@ namespace AegisGuard\Bot\Services;
 use AegisGuard\Bot\Config\Env;
 use AegisGuard\Bot\Config\FeatureRegistry;
 use AegisGuard\Bot\Database\Connection;
+use AegisGuard\Bot\I18n\Translator;
+use AegisGuard\Bot\Telegram\ApiClient;
 
 /**
- * Manages chat records, 300+ feature flags, lock states, presets, and audit trails in MySQL.
+ * Manages chat records, 315 modular feature flags, global bot settings,
+ * lock states, presets, and audit trails in MySQL.
  */
 final class ChatSettingsService
 {
@@ -17,10 +20,19 @@ final class ChatSettingsService
     private array $settingsCache = [];
     /** @var array<int, string> */
     private array $langCache = [];
+    /** @var array<string, string> */
+    private array $botStateCache = [];
 
-    public function ensureChat(int $chatId, string $type, string $title, ?string $username = null): void
-    {
-        $defaultLang = Env::get('DEFAULT_LANG', 'en');
+    public function ensureChat(
+        int $chatId,
+        string $type,
+        string $title,
+        ?string $username = null,
+        ?string $preferredLang = null
+    ): void {
+        $initLang = ($preferredLang !== null && isset(Translator::LANGUAGES[$preferredLang]))
+            ? $preferredLang
+            : $this->getBotDefaultLanguage();
 
         Connection::execute(
             'INSERT INTO chats (chat_id, type, title, username, language)
@@ -30,7 +42,7 @@ final class ChatSettingsService
                title = IF(VALUES(title) <> "", VALUES(title), title),
                username = VALUES(username),
                is_active = 1',
-            [$chatId, $type, $title, $username, $defaultLang]
+            [$chatId, $type, $title, $username, $initLang]
         );
 
         $exists = Connection::fetchOne('SELECT chat_id FROM chat_settings WHERE chat_id = ?', [$chatId]);
@@ -63,7 +75,7 @@ final class ChatSettingsService
         $username = isset($user['username']) ? (string) $user['username'] : null;
         $first = (string) ($user['first_name'] ?? '');
         $last = isset($user['last_name']) ? (string) $user['last_name'] : null;
-        $lang = isset($user['language_code']) ? substr((string) $user['language_code'], 0, 10) : Env::get('DEFAULT_LANG', 'en');
+        $lang = isset($user['language_code']) ? substr((string) $user['language_code'], 0, 10) : $this->getBotDefaultLanguage();
         $isBot = !empty($user['is_bot']) ? 1 : 0;
 
         Connection::execute(
@@ -72,7 +84,8 @@ final class ChatSettingsService
              ON DUPLICATE KEY UPDATE
                username = VALUES(username),
                first_name = VALUES(first_name),
-               last_name = VALUES(last_name)',
+               last_name = VALUES(last_name),
+               language_code = IF(VALUES(language_code) <> "", VALUES(language_code), language_code)',
             [$userId, $username, $first, $last, $lang, $isBot]
         );
 
@@ -90,7 +103,10 @@ final class ChatSettingsService
             return $this->langCache[$chatId];
         }
         $row = Connection::fetchOne('SELECT language FROM chats WHERE chat_id = ?', [$chatId]);
-        $lang = (string) ($row['language'] ?? Env::get('DEFAULT_LANG', 'en'));
+        $lang = (string) ($row['language'] ?? $this->getBotDefaultLanguage());
+        if (!isset(Translator::LANGUAGES[$lang])) {
+            $lang = $this->getBotDefaultLanguage();
+        }
         $this->langCache[$chatId] = $lang;
         return $lang;
     }
@@ -99,6 +115,85 @@ final class ChatSettingsService
     {
         Connection::execute('UPDATE chats SET language = ? WHERE chat_id = ?', [$lang, $chatId]);
         $this->langCache[$chatId] = $lang;
+    }
+
+    public function getBotState(string $key, string $default = ''): string
+    {
+        if (array_key_exists($key, $this->botStateCache)) {
+            return $this->botStateCache[$key];
+        }
+        $row = Connection::fetchOne('SELECT state_value FROM bot_state WHERE state_key = ?', [$key]);
+        if ($row === null) {
+            return $default;
+        }
+        $val = (string) $row['state_value'];
+        $this->botStateCache[$key] = $val;
+        return $val;
+    }
+
+    public function setBotState(string $key, string $value): void
+    {
+        Connection::execute(
+            'INSERT INTO bot_state (state_key, state_value) VALUES (?, ?)
+             ON DUPLICATE KEY UPDATE state_value = VALUES(state_value)',
+            [$key, $value]
+        );
+        $this->botStateCache[$key] = $value;
+    }
+
+    public function getBotDefaultLanguage(): string
+    {
+        $configured = $this->getBotState('bot_default_lang', Env::get('DEFAULT_LANG', 'en'));
+        return isset(Translator::LANGUAGES[$configured]) ? $configured : 'en';
+    }
+
+    public function getBotDisplayName(string $lang, Translator $i18n): string
+    {
+        $custom = trim($this->getBotState('bot_display_name', ''));
+        if ($custom !== '') {
+            return $custom;
+        }
+        return $i18n->get($lang, 'bot_default_name');
+    }
+
+    public function isBotIconEnabled(): bool
+    {
+        return $this->getBotState('bot_icon_enabled', '1') !== '0';
+    }
+
+    public function getBotIconFileId(ApiClient $api, bool $forceRefresh = false): ?string
+    {
+        if (!$this->isBotIconEnabled() && !$forceRefresh) {
+            return null;
+        }
+        $stored = trim($this->getBotState('bot_icon_file_id', ''));
+        if ($stored !== '' && !$forceRefresh) {
+            return $stored;
+        }
+
+        if (!$forceRefresh && $this->getBotState('bot_icon_auto_checked', '') === '1') {
+            return $stored !== '' ? $stored : null;
+        }
+
+        $this->setBotState('bot_icon_auto_checked', '1');
+        $me = $api->getMe();
+        $botId = (int) ($me['result']['id'] ?? 0);
+        if ($botId <= 0) {
+            return $stored !== '' ? $stored : null;
+        }
+
+        $photos = $api->getUserProfilePhotos($botId, 1);
+        $sizes = $photos['result']['photos'][0] ?? [];
+        if (is_array($sizes) && $sizes !== []) {
+            $largest = end($sizes);
+            if (is_array($largest) && !empty($largest['file_id'])) {
+                $fileId = (string) $largest['file_id'];
+                $this->setBotState('bot_icon_file_id', $fileId);
+                return $fileId;
+            }
+        }
+
+        return $stored !== '' ? $stored : null;
     }
 
     /**
@@ -259,6 +354,9 @@ final class ChatSettingsService
             $features['captcha_gate_enabled'] = true;
             $features['lock_apk_exe'] = true;
             $features['lock_bot_add'] = true;
+            $features['anti_admin_deletion_guard'] = true;
+            $features['anti_unauth_admin_promote'] = true;
+            $features['anti_admin_nuke_shield'] = true;
             $this->updateSettingColumn($chatId, 'captcha_enabled', 1);
             $this->updateSettingColumn($chatId, 'antiraid_enabled', 1);
         } elseif ($preset === 'relaxed') {

@@ -56,8 +56,9 @@ final class CaptchaService
         }
 
         $lang = $this->settings->getChatLanguage($chatId);
-        $name = trim((string) ($user['first_name'] ?? 'Member'));
-        $mention = InputValidator::userMention($userId, $name);
+        $name = trim((string) ($user['first_name'] ?? ''));
+        $mentionLabel = ($this->settings->isFeatureEnabled($chatId, 'welcome_mention_user') && $name !== '') ? $name : '👤';
+        $mention = InputValidator::userMention($userId, $mentionLabel);
 
         [$promptText, $expected, $keyboard] = $this->buildChallenge($chatId, $userId, $mode, $lang, $mention, $timeout);
 

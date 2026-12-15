@@ -114,6 +114,29 @@ final class ApiClient
      * @param array<string, mixed> $extra
      * @return array<string, mixed>
      */
+    public function sendPhoto(int|string $chatId, string $photo, string $caption = '', ?array $inlineKeyboard = null, array $extra = []): array
+    {
+        $params = array_merge([
+            'chat_id' => $chatId,
+            'photo' => $photo,
+            'parse_mode' => 'HTML',
+        ], $extra);
+
+        if ($caption !== '') {
+            $params['caption'] = $caption;
+        }
+        if ($inlineKeyboard !== null && $inlineKeyboard !== []) {
+            $params['reply_markup'] = ['inline_keyboard' => $inlineKeyboard];
+        }
+
+        return $this->request('sendPhoto', $params);
+    }
+
+    /**
+     * @param list<list<array<string, mixed>>>|null $inlineKeyboard
+     * @param array<string, mixed> $extra
+     * @return array<string, mixed>
+     */
     public function editMessageText(int|string $chatId, int $messageId, string $text, ?array $inlineKeyboard = null, array $extra = []): array
     {
         $params = array_merge([
@@ -311,6 +334,43 @@ final class ApiClient
     }
 
     /**
+     * Promotes or demotes a chat/channel member with an explicit rights map.
+     *
+     * @param array<string, bool> $rights
+     * @return array<string, mixed>
+     */
+    public function promoteChatMemberWithRights(int|string $chatId, int $userId, array $rights): array
+    {
+        $allowedKeys = [
+            'is_anonymous',
+            'can_manage_chat',
+            'can_delete_messages',
+            'can_manage_video_chats',
+            'can_restrict_members',
+            'can_promote_members',
+            'can_change_info',
+            'can_invite_users',
+            'can_post_stories',
+            'can_edit_stories',
+            'can_delete_stories',
+            'can_post_messages',
+            'can_edit_messages',
+            'can_pin_messages',
+            'can_manage_topics',
+        ];
+        $params = [
+            'chat_id' => $chatId,
+            'user_id' => $userId,
+        ];
+        foreach ($allowedKeys as $k) {
+            if (array_key_exists($k, $rights)) {
+                $params[$k] = (bool) $rights[$k];
+            }
+        }
+        return $this->request('promoteChatMember', $params);
+    }
+
+    /**
      * @return array<string, mixed>
      */
     public function setChatAdministratorCustomTitle(int|string $chatId, int $userId, string $customTitle): array
@@ -407,6 +467,21 @@ final class ApiClient
     public function exportChatInviteLink(int|string $chatId): array
     {
         return $this->request('exportChatInviteLink', ['chat_id' => $chatId]);
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function createChatInviteLink(int|string $chatId, int $memberLimit = 1, string $name = ''): array
+    {
+        $params = [
+            'chat_id' => $chatId,
+            'member_limit' => max(1, min(99999, $memberLimit)),
+        ];
+        if ($name !== '') {
+            $params['name'] = mb_substr($name, 0, 32, 'UTF-8');
+        }
+        return $this->request('createChatInviteLink', $params);
     }
 
     /**
@@ -558,5 +633,17 @@ final class ApiClient
     public function getMe(): array
     {
         return $this->request('getMe');
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function getUserProfilePhotos(int $userId, int $limit = 1): array
+    {
+        return $this->request('getUserProfilePhotos', [
+            'user_id' => $userId,
+            'offset' => 0,
+            'limit' => max(1, min(100, $limit)),
+        ]);
     }
 }

@@ -49,15 +49,15 @@ final class BotApplication
         $permissions = new PermissionService($this->api);
         $moderation = new ModerationService($this->api, $this->settings, $permissions, $this->i18n);
         $protection = new ProtectionService($this->api, $this->settings, $permissions, $moderation, $this->i18n);
-        $channelGuard = new ChannelGuardService($this->api, $this->settings, $this->i18n);
+        $autoInteraction = new AutoInteractionService($this->api, $this->settings, $permissions, $this->i18n);
+        $channelGuard = new ChannelGuardService($this->api, $this->settings, $permissions, $this->i18n, $autoInteraction);
         $this->captcha = new CaptchaService($this->api, $this->settings, $this->i18n);
         $welcome = new WelcomeService($this->api, $this->settings, $this->i18n);
         $this->automation = new AutomationService($this->api, $this->settings, $permissions, $this->i18n);
-        $autoInteraction = new AutoInteractionService($this->api, $this->settings, $this->i18n);
         $adminRestrict = new AdminRestrictionService($this->api, $this->settings, $permissions, $this->i18n);
         $federation = new FederationService($this->api);
 
-        $adminPanel = new AdminPanelHandler($this->api, $this->settings, $permissions, $channelGuard, $adminRestrict, $this->i18n);
+        $adminPanel = new AdminPanelHandler($this->api, $this->settings, $permissions, $channelGuard, $adminRestrict, $this->i18n, $autoInteraction);
         $commands = new CommandHandler(
             $this->api,
             $this->settings,
@@ -69,7 +69,8 @@ final class BotApplication
             $adminRestrict,
             $federation,
             $adminPanel,
-            $this->i18n
+            $this->i18n,
+            $autoInteraction
         );
 
         $this->callbacks = new CallbackHandler(
@@ -81,7 +82,8 @@ final class BotApplication
             $channelGuard,
             $adminRestrict,
             $adminPanel,
-            $this->i18n
+            $this->i18n,
+            $autoInteraction
         );
 
         $this->messages = new MessageHandler(

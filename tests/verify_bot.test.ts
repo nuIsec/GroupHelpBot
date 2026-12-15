@@ -115,6 +115,17 @@ function scanPhpStructure(source: string): {
   };
 }
 
+function parsePhpFlatMap(filePath: string): Record<string, string> {
+  const src = fs.readFileSync(filePath, 'utf8');
+  const map: Record<string, string> = {};
+  const re = /^\s*'([a-z0-9_]+)'\s*=>\s*'((?:\\.|[^'\\])*)'/gm;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(src)) !== null) {
+    map[m[1]] = m[2].replace(/\\'/g, "'").replace(/\\\\/g, '\\');
+  }
+  return map;
+}
+
 function parsePhpLocaleKeys(filePath: string): Set<string> {
   const src = fs.readFileSync(filePath, 'utf8');
   const keys = new Set<string>();
@@ -137,7 +148,7 @@ test('All PHP files have valid opening tags, balanced delimiters, and valid PSR-
     path.join(ROOT, 'cli.php'),
   ];
 
-  assert.ok(phpFiles.length >= 28, `Expected >=28 PHP files, found ${phpFiles.length}`);
+  assert.ok(phpFiles.length >= 29, `Expected >=29 PHP files, found ${phpFiles.length}`);
 
   for (const file of phpFiles) {
     const src = fs.readFileSync(file, 'utf8');
@@ -171,7 +182,7 @@ test('All PHP files have valid opening tags, balanced delimiters, and valid PSR-
   }
 });
 
-test('FeatureRegistry contains 310 distinct features across 15 categories and valid title keys', () => {
+test('FeatureRegistry contains 315 distinct features across 15 categories and valid title keys', () => {
   const registrySrc = fs.readFileSync(path.join(ROOT, 'bot/Config/FeatureRegistry.php'), 'utf8');
   const enKeys = parsePhpLocaleKeys(path.join(ROOT, 'locales/en.php'));
 
@@ -190,49 +201,28 @@ test('FeatureRegistry contains 310 distinct features across 15 categories and va
   while ((fm = featureKeyRe.exec(registrySrc)) !== null) {
     featureKeys.push(fm[1]);
   }
-  assert.equal(featureKeys.length, 310, `Expected 310 features, found ${featureKeys.length}`);
-  assert.equal(new Set(featureKeys).size, 310, 'Feature keys must all be unique');
-});
+  assert.equal(featureKeys.length, 315, `Expected 315 features, found ${featureKeys.length}`);
+  assert.equal(new Set(featureKeys).size, 315, 'Feature keys must all be unique');
 
-test('AdminPanel main menu has 50 distinct transparent buttons and all feature keys exist', () => {
+  // Ensure every section feature in AdminPanelHandler exists in FeatureRegistry
   const panelSrc = fs.readFileSync(path.join(ROOT, 'bot/Handlers/AdminPanelHandler.php'), 'utf8');
-  const registrySrc = fs.readFileSync(path.join(ROOT, 'bot/Config/FeatureRegistry.php'), 'utf8');
-
-  const mainStart = panelSrc.indexOf('public function renderMainMenu(');
-  const mainEnd = panelSrc.indexOf('public function renderAdminRestrictionMenu(');
-  assert.ok(mainStart > 0 && mainEnd > mainStart, 'Could not locate renderMainMenu bounds');
-
-  const mainBlock = panelSrc.slice(mainStart, mainEnd);
-
-  // Count $t('feature_key', 'Label') instant toggles + explicit module buttons
-  const toggleRe = /\$t\('([a-z0-9_]+)',\s*'([^']+)'\)/g;
-  const toggles: string[] = [];
-  let m: RegExpExecArray | null;
-  while ((m = toggleRe.exec(mainBlock)) !== null) {
-    toggles.push(m[1]);
-    assert.ok(registrySrc.includes(`'${m[1]}' =>`), `AdminPanel toggle references unknown feature ${m[1]}`);
+  const secMatch = panelSrc.match(/public const SECTIONS\s*=\s*\[(.*?)\];/s);
+  assert.ok(secMatch, 'AdminPanelHandler must define SECTIONS');
+  const secFeatRe = /^\s{16}'([a-z0-9_]+)',/gm;
+  let sf: RegExpExecArray | null;
+  let secFeatCount = 0;
+  while ((sf = secFeatRe.exec(secMatch[1])) !== null) {
+    secFeatCount++;
+    assert.ok(registrySrc.includes(`'${sf[1]}' =>`), `Section references unknown feature ${sf[1]}`);
   }
-
-  const moduleBtnRe = /'callback_data'\s*=>\s*"adm:([a-z0-9_]+):/g;
-  const moduleBtns: string[] = [];
-  while ((m = moduleBtnRe.exec(mainBlock)) !== null) {
-    if (m[1] !== 'mtog') {
-      moduleBtns.push(m[1]);
-    }
-  }
-
-  const totalMainButtons = toggles.length + moduleBtns.length;
-  assert.equal(toggles.length, 40, `Expected 40 distinct instant toggles in /admin, found ${toggles.length}`);
-  assert.equal(moduleBtns.length, 10, `Expected 10 distinct module buttons in /admin, found ${moduleBtns.length}`);
-  assert.equal(totalMainButtons, 50, `Expected 50 distinct buttons in /admin main panel, found ${totalMainButtons}`);
-  assert.equal(new Set(toggles).size, 40, 'All 40 feature toggle buttons must be unique');
-  assert.equal(new Set(moduleBtns).size, 10, 'All 10 module buttons must be unique');
+  assert.ok(secFeatCount >= 40, `Expected >=40 features across sections, found ${secFeatCount}`);
 });
 
-test('All 8 language packs exist and have 100% key parity with English default', () => {
+test('All 8 language packs and 315 feature labels have 100% parity and zero leaked English ASCII words in non-Latin packs', () => {
   const langs = ['en', 'ar', 'zh', 'ru', 'es', 'ko', 'id', 'tr'];
+  const nonLatin = new Set(['ar', 'zh', 'ru', 'ko']);
   const enKeys = parsePhpLocaleKeys(path.join(ROOT, 'locales/en.php'));
-  assert.ok(enKeys.size >= 83, `Expected >=83 English locale keys, got ${enKeys.size}`);
+  assert.ok(enKeys.size >= 200, `Expected >=200 English locale keys, got ${enKeys.size}`);
 
   for (const lang of langs) {
     const file = path.join(ROOT, `locales/${lang}.php`);
@@ -241,10 +231,105 @@ test('All 8 language packs exist and have 100% key parity with English default',
     for (const k of enKeys) {
       assert.ok(keys.has(k), `Locale ${lang}.php is missing key '${k}'`);
     }
+
+    if (nonLatin.has(lang)) {
+      const flat = parsePhpFlatMap(file);
+      for (const [k, v] of Object.entries(flat)) {
+        const stripped = v
+          .replace(/<[^>]+>/g, ' ')
+          .replace(/\{[a-z0-9_]+\}/gi, ' ')
+          .replace(/\/[a-z0-9_]+/gi, ' ')
+          .replace(/\\n/g, ' ');
+        const ascii = stripped.match(/[A-Za-z]+/g);
+        assert.equal(ascii, null, `Non-Latin locale ${lang}.php key '${k}' leaked ASCII word(s): ${ascii?.join(', ')}`);
+      }
+    }
+  }
+
+  const featuresSrc = fs.readFileSync(path.join(ROOT, 'locales/features.php'), 'utf8');
+  for (const lang of langs) {
+    const matches = featuresSrc.match(new RegExp(`'${lang}'\\s*=>\\s*'((?:\\\\.|[^'\\\\])*)'`, 'g')) ?? [];
+    assert.equal(matches.length, 315, `locales/features.php expected 315 entries for '${lang}', found ${matches.length}`);
+    if (nonLatin.has(lang)) {
+      for (const line of matches) {
+        const val = line.replace(new RegExp(`^'${lang}'\\s*=>\\s*'`), '').slice(0, -1);
+        const ascii = val.match(/[A-Za-z]+/g);
+        assert.equal(ascii, null, `locales/features.php '${lang}' leaked ASCII word(s): ${ascii?.join(', ')} in ${val}`);
+      }
+    }
   }
 });
 
-test('MySQL schema defines all 30 tables including admin_registrations and admin_restrictions without chat_backups', () => {
+test('Role separation, /start bot icon + username + language button, and Back buttons across all sections', () => {
+  const panelSrc = fs.readFileSync(path.join(ROOT, 'bot/Handlers/AdminPanelHandler.php'), 'utf8');
+  const cmdSrc = fs.readFileSync(path.join(ROOT, 'bot/Handlers/CommandHandler.php'), 'utf8');
+  const msgSrc = fs.readFileSync(path.join(ROOT, 'bot/Handlers/MessageHandler.php'), 'utf8');
+  const cbSrc = fs.readFileSync(path.join(ROOT, 'bot/Handlers/CallbackHandler.php'), 'utf8');
+
+  // /start checks username, bot icon, language button, and role-separated panel button
+  assert.ok(panelSrc.includes('sendPhoto('), 'renderStartScreen must support sending Bot Icon photo above buttons');
+  assert.ok(panelSrc.includes("$from['username']"), 'renderStartScreen must inspect user @username');
+  assert.ok(panelSrc.includes("btn_admin_panel") && panelSrc.includes("btn_my_panel"), 'Must separate Admin Panel vs My Control Panel');
+  assert.ok(panelSrc.includes('$this->permissions->isSudo($userId)'), 'Admin Panel button must be gated by isSudo');
+  assert.ok(panelSrc.includes('usr:lang:'), '/start must include a Language switch button');
+
+  // MessageHandler detects Telegram user language_code on private messages
+  assert.ok(msgSrc.includes('detectUserLanguage('), 'MessageHandler must detect user Telegram language_code');
+
+  // /admin command and botcfg:* callbacks strictly require Bot Administrator (isSudo)
+  const adminCaseStart = cmdSrc.indexOf("case 'admin':");
+  const adminCaseEnd = cmdSrc.indexOf("case 'mypanel':");
+  assert.ok(adminCaseStart > 0 && adminCaseEnd > adminCaseStart, 'Could not locate /admin command block');
+  const adminCaseBlock = cmdSrc.slice(adminCaseStart, adminCaseEnd);
+  assert.ok(adminCaseBlock.includes('isSudo($userId)'), '/admin command must check isSudo($userId)');
+  assert.ok(adminCaseBlock.includes('err_bot_admin_only'), '/admin must inform non-bot-admins it is only for Bot Administrator');
+  assert.ok(cbSrc.includes('function handleBotConfigCallback') && cbSrc.includes('isSudo($clickerId)'), 'botcfg:* must strictly check isSudo');
+
+  // Every submenu render* method in AdminPanelHandler includes btn_back
+  const submenus = [
+    'renderMandatoryRegistrationScreen',
+    'renderMainMenu',
+    'renderSectionMenu',
+    'renderAdminRestrictionMenu',
+    'renderAdminRegistrationMenu',
+    'renderBlockUnblockMenu',
+    'showManagedChatSelector',
+    'renderBotSettingsMenu',
+    'renderBotDefaultLangMenu',
+    'renderUserControlPanel',
+    'renderUserManagedChats',
+    'renderUserLanguageMenu',
+    'renderCategoryIndex',
+    'renderLanguageMenu',
+    'renderCaptchaMenu',
+    'renderWarningsMenu',
+    'renderChannelGuardMenu',
+    'renderAutoInteractionMenu',
+    'renderPresetsMenu',
+    'renderStatsAndAudit',
+  ];
+  for (const fn of submenus) {
+    const start = panelSrc.indexOf(`function ${fn}(`);
+    assert.ok(start > 0, `Missing method ${fn}`);
+    const nextFn = panelSrc.indexOf('function ', start + 20);
+    const slice = nextFn > start ? panelSrc.slice(start, nextFn) : panelSrc.slice(start);
+    assert.ok(slice.includes("'btn_back'"), `${fn} must include a Back button underneath`);
+  }
+});
+
+test('Channel & Group Anti-Admin Deletion, Restore, and Admin Nuke Protection are wired', () => {
+  const guardSrc = fs.readFileSync(path.join(ROOT, 'bot/Services/ChannelGuardService.php'), 'utf8');
+  const msgSrc = fs.readFileSync(path.join(ROOT, 'bot/Handlers/MessageHandler.php'), 'utf8');
+
+  assert.ok(msgSrc.includes('handleChatMemberSecurity('), 'MessageHandler must dispatch chat_member updates to ChannelGuardService::handleChatMemberSecurity');
+  assert.ok(msgSrc.includes('syncChatAdminsToSnapshots('), 'MessageHandler must snapshot chat admins when bot becomes admin');
+  assert.ok(guardSrc.includes('anti_admin_deletion'), 'ChannelGuardService must enforce anti_admin_deletion');
+  assert.ok(guardSrc.includes('promoteChatMemberWithRights('), 'ChannelGuardService must restore admin rights via promoteChatMemberWithRights');
+  assert.ok(guardSrc.includes('createChatInviteLink('), 'ChannelGuardService must generate single-use invite link to restore removed channel admins');
+  assert.ok(guardSrc.includes('admin_snapshots'), 'ChannelGuardService must persist admin snapshots in admin_snapshots');
+});
+
+test('MySQL schema defines all 33 tables including admin_snapshots, auto_interactions, and pending_group_notices without chat_backups', () => {
   const schemaSrc = fs.readFileSync(path.join(ROOT, 'database/schema.sql'), 'utf8');
   const tables = new Set<string>();
   const tableRe = /CREATE TABLE IF NOT EXISTS `([a-z0-9_]+)`/g;
@@ -256,6 +341,7 @@ test('MySQL schema defines all 30 tables including admin_registrations and admin
   const requiredTables = [
     'chats', 'chat_settings', 'chat_locks', 'chat_allowlist', 'force_channels',
     'users', 'chat_members', 'admin_connections', 'admin_registrations', 'admin_restrictions',
+    'admin_snapshots', 'auto_interactions', 'pending_group_notices',
     'warnings', 'moderation_actions', 'global_bans', 'filters', 'blacklists', 'notes',
     'welcomes', 'captcha_challenges', 'federations', 'fed_chats', 'fed_admins', 'fed_bans',
     'channel_guards', 'channel_media_hashes', 'flood_counters', 'raid_events',
@@ -295,32 +381,37 @@ test('.env, webhook.php, and migrate.php configure automatic webhook & DB setup 
   assert.ok(migrateSrc.includes('Migrator::migrate('), 'migrate.php must invoke Migrator::migrate');
 });
 
-test('Callback routes in AdminPanelHandler are handled by CallbackHandler and <= 64 bytes', () => {
+test('All callback routes in AdminPanelHandler (adm:*, usr:*, botcfg:*) are handled by CallbackHandler and <= 64 bytes', () => {
   const cbSrc = fs.readFileSync(path.join(ROOT, 'bot/Handlers/CallbackHandler.php'), 'utf8');
   const panelSrc = fs.readFileSync(path.join(ROOT, 'bot/Handlers/AdminPanelHandler.php'), 'utf8');
 
-  const admEmitted = new Set<string>();
-  const re = /callback_data'\s*=>\s*"?adm:([a-z_]+)/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(panelSrc)) !== null) {
-    admEmitted.add(m[1]);
-  }
-
-  for (const action of admEmitted) {
-    assert.ok(
-      cbSrc.includes(`case '${action}':`) || cbSrc.includes(`$action === '${action}'`),
-      `AdminPanelHandler emits adm:${action}, which is not handled in CallbackHandler`
-    );
+  for (const ns of ['adm', 'usr', 'botcfg']) {
+    const emitted = new Set<string>();
+    const re = new RegExp(`'callback_data'\\s*=>\\s*"?${ns}:([a-z_]+)`, 'g');
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(panelSrc)) !== null) {
+      emitted.add(m[1]);
+    }
+    for (const action of emitted) {
+      assert.ok(
+        cbSrc.includes(`case '${action}':`) || cbSrc.includes(`$action === '${action}'`),
+        `AdminPanelHandler emits ${ns}:${action}, which is not handled in CallbackHandler`
+      );
+    }
   }
 
   const sampleChatId = '-10012345678901';
   const worstCases = [
-    `adm:mtog:${sampleChatId}:309`,
+    `adm:mtog:${sampleChatId}:314`,
+    `adm:sec:${sampleChatId}:profanity`,
+    `adm:stog:${sampleChatId}:profanity:314`,
     `adm:tog:${sampleChatId}:14:9:19`,
     `adm:catall:${sampleChatId}:14:1:9`,
     `adm:arex:${sampleChatId}:9999999999:604800`,
     `adm:uact:${sampleChatId}:unmute:9999999999`,
     `adm:chntog:${sampleChatId}:anti_unauthorized_edit`,
+    `usr:setlang:${sampleChatId}:ar`,
+    `botcfg:setlang:ar`,
     `cap:ans:${sampleChatId}:9999999999:pass`,
   ];
   for (const data of worstCases) {
@@ -359,7 +450,7 @@ test('Security policy: zero backup features, zero file uploads, and zero hosting
   assert.equal(cmdSrc.includes("case 'import':"), false, 'CommandHandler must not implement /import');
 });
 
-test('BotCommands defines valid Telegram commands (/start, /admin, etc.) for default and admin scopes', () => {
+test('BotCommands defines valid Telegram commands (/start, /mypanel, /admin, etc.) for default and admin scopes', () => {
   const botCmdsSrc = fs.readFileSync(path.join(ROOT, 'bot/Config/BotCommands.php'), 'utf8');
   const cmdRe = /\['command'\s*=>\s*'([a-z0-9_]+)',\s*'description'\s*=>\s*'([^']+)'\]/g;
   const cmds: Array<{ command: string; description: string }> = [];
@@ -368,9 +459,9 @@ test('BotCommands defines valid Telegram commands (/start, /admin, etc.) for def
     cmds.push({ command: m[1], description: m[2] });
   }
 
-  assert.ok(cmds.length >= 20, `Expected >= 20 command entries across scopes, got ${cmds.length}`);
+  assert.ok(cmds.length >= 25, `Expected >= 25 command entries across scopes, got ${cmds.length}`);
   const names = new Set(cmds.map((c) => c.command));
-  for (const required of ['start', 'admin', 'help', 'lang', 'regadmin', 'assignadmin', 'adminmute', 'block', 'unblock', 'locks', 'captcha', 'forcejoin']) {
+  for (const required of ['start', 'mypanel', 'admin', 'help', 'lang', 'regadmin', 'assignadmin', 'adminmute', 'block', 'unblock', 'locks', 'captcha', 'forcejoin', 'addinteract', 'interacts', 'delinteract', 'setbotname', 'setbotlang', 'setboticon']) {
     assert.ok(names.has(required), `BotCommands missing required command /${required}`);
   }
   for (const c of cmds) {
@@ -380,4 +471,38 @@ test('BotCommands defines valid Telegram commands (/start, /admin, etc.) for def
     assert.notEqual(c.command, 'import');
   }
   assert.ok(botCmdsSrc.includes('all_chat_administrators'), 'BotCommands must register admin command scope too');
+});
+
+test('Adaptive full-width buttons, custom channel/group auto-interactions, join privacy, and /start group/channel guard', () => {
+  const validatorSrc = fs.readFileSync(path.join(ROOT, 'bot/Security/InputValidator.php'), 'utf8');
+  const panelSrc = fs.readFileSync(path.join(ROOT, 'bot/Handlers/AdminPanelHandler.php'), 'utf8');
+  const cbSrc = fs.readFileSync(path.join(ROOT, 'bot/Handlers/CallbackHandler.php'), 'utf8');
+  const cmdSrc = fs.readFileSync(path.join(ROOT, 'bot/Handlers/CommandHandler.php'), 'utf8');
+  const msgSrc = fs.readFileSync(path.join(ROOT, 'bot/Handlers/MessageHandler.php'), 'utf8');
+  const guardSrc = fs.readFileSync(path.join(ROOT, 'bot/Services/ChannelGuardService.php'), 'utf8');
+  const aiSrc = fs.readFileSync(path.join(ROOT, 'bot/Services/AutoInteractionService.php'), 'utf8');
+  const welcomeSrc = fs.readFileSync(path.join(ROOT, 'bot/Services/WelcomeService.php'), 'utf8');
+  const regSrc = fs.readFileSync(path.join(ROOT, 'bot/Config/FeatureRegistry.php'), 'utf8');
+
+  // 1. Adaptive full-width button layout prevents clipping
+  assert.ok(validatorSrc.includes('function layoutButtons('), 'InputValidator must implement layoutButtons');
+  assert.ok(validatorSrc.includes('function layoutRow('), 'InputValidator must implement layoutRow');
+  assert.ok(panelSrc.includes('InputValidator::layoutButtons('), 'AdminPanelHandler must use InputValidator::layoutButtons');
+  assert.ok(cbSrc.includes('InputValidator::layoutButtons('), 'CallbackHandler must use InputValidator::layoutButtons');
+  assert.ok(cmdSrc.includes('InputValidator::layoutButtons('), 'CommandHandler must use InputValidator::layoutButtons');
+
+  // 2. Custom auto-interaction rules for users, admins, and channel posts
+  assert.ok(aiSrc.includes('function processChannelPost('), 'AutoInteractionService must process channel posts');
+  assert.ok(aiSrc.includes("'admins'") && aiSrc.includes("'users'") && aiSrc.includes("'all'"), 'AutoInteractionService must support users, admins, and all targets');
+  assert.ok(guardSrc.includes('processChannelPost('), 'ChannelGuardService must trigger channel auto-interactions');
+  assert.ok(cbSrc.includes("case 'ai':") && cbSrc.includes("case 'aiadd':") && cbSrc.includes("case 'aitog':") && cbSrc.includes("case 'aidel':"), 'CallbackHandler must handle adm:ai* callbacks');
+
+  // 3. Join privacy: welcome disabled by default, bot joins skipped, mention gated
+  assert.ok(regSrc.includes("'welcome_enabled' => ['default' => false"), 'welcome_enabled must default to false so joiners are not announced in groups');
+  assert.ok(welcomeSrc.includes("!empty($user['is_bot'])") && welcomeSrc.includes("'welcome_mention_user'"), 'WelcomeService must skip bots and respect welcome_mention_user');
+
+  // 4. /start and private commands blocked in groups & channels + auto-deleted notice on PM
+  assert.ok(cmdSrc.includes('err_cmd_bot_only') && cmdSrc.includes('pending_group_notices'), 'CommandHandler must block /start in groups, send err_cmd_bot_only, and track pending_group_notices');
+  assert.ok(guardSrc.includes('err_cmd_bot_only') && guardSrc.includes('pending_group_notices'), 'ChannelGuardService must block /start in channels, send err_cmd_bot_only, and track pending_group_notices');
+  assert.ok(msgSrc.includes('SELECT chat_id, notice_message_id FROM pending_group_notices WHERE user_id = ?') && msgSrc.includes('DELETE FROM pending_group_notices WHERE user_id = ?'), 'MessageHandler must delete pending group/channel notices when user messages bot in private');
 });

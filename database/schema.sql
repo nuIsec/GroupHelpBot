@@ -323,6 +323,9 @@ CREATE TABLE IF NOT EXISTS `channel_guards` (
   `auto_sign_author` TINYINT(1) NOT NULL DEFAULT 0,
   `auto_delete_after_sec` INT UNSIGNED NOT NULL DEFAULT 0,
   `protected_content` TINYINT(1) NOT NULL DEFAULT 0,
+  `anti_admin_deletion` TINYINT(1) NOT NULL DEFAULT 1,
+  `anti_unauth_promote` TINYINT(1) NOT NULL DEFAULT 1,
+  `anti_admin_nuke` TINYINT(1) NOT NULL DEFAULT 1,
   `updated_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (`channel_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -432,6 +435,45 @@ CREATE TABLE IF NOT EXISTS `admin_restrictions` (
   UNIQUE KEY `uniq_admin_restrict` (`chat_id`, `user_id`),
   KEY `idx_admin_restrict_exp` (`expires_at`, `is_active`),
   CONSTRAINT `fk_adm_rest_chat` FOREIGN KEY (`chat_id`) REFERENCES `chats` (`chat_id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Admin Permission Snapshots & Pending Auto-Restore for Channel/Group Anti-Admin-Deletion
+CREATE TABLE IF NOT EXISTS `admin_snapshots` (
+  `chat_id` BIGINT NOT NULL,
+  `user_id` BIGINT NOT NULL,
+  `role_status` VARCHAR(32) NOT NULL DEFAULT 'administrator',
+  `permissions_json` JSON NOT NULL,
+  `pending_restore` TINYINT(1) NOT NULL DEFAULT 0,
+  `updated_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`chat_id`, `user_id`),
+  CONSTRAINT `fk_adm_snap_chat` FOREIGN KEY (`chat_id`) REFERENCES `chats` (`chat_id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Custom Channel & Group Automatic Interaction Rules (User & Admin Message Triggers)
+CREATE TABLE IF NOT EXISTS `auto_interactions` (
+  `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  `chat_id` BIGINT NOT NULL,
+  `target_sender` ENUM('all', 'users', 'admins') NOT NULL DEFAULT 'all',
+  `trigger_pattern` VARCHAR(255) NOT NULL DEFAULT '*',
+  `reply_text` TEXT NOT NULL,
+  `is_active` TINYINT(1) NOT NULL DEFAULT 1,
+  `created_by` BIGINT NOT NULL DEFAULT 0,
+  `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_auto_int_chat` (`chat_id`, `is_active`),
+  CONSTRAINT `fk_auto_int_chat` FOREIGN KEY (`chat_id`) REFERENCES `chats` (`chat_id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Tracked Group/Channel Command Notices Deleted When User Opens Private Chat
+CREATE TABLE IF NOT EXISTS `pending_group_notices` (
+  `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  `user_id` BIGINT NOT NULL,
+  `chat_id` BIGINT NOT NULL,
+  `notice_message_id` BIGINT NOT NULL,
+  `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_pending_notice_user` (`user_id`),
+  KEY `idx_pending_notice_chat` (`chat_id`, `notice_message_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 SET FOREIGN_KEY_CHECKS = 1;

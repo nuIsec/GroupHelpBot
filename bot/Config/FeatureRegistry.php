@@ -225,13 +225,14 @@ final class FeatureRegistry
                     'channel_post_button_append' => ['default' => false],
                     'channel_post_hashtag_append' => ['default' => false],
                     'channel_admin_alert_on_edit' => ['default' => true],
+                    'channel_owner_security_alerts' => ['default' => true],
                 ],
             ],
             'welcome_onboarding' => [
                 'icon' => '👋',
                 'title_key' => 'cat_welcome',
                 'features' => [
-                    'welcome_enabled' => ['default' => true, 'cmd' => 'welcome'],
+                    'welcome_enabled' => ['default' => false, 'cmd' => 'welcome'],
                     'welcome_custom_text' => ['default' => true, 'cmd' => 'setwelcome'],
                     'welcome_media_support' => ['default' => true],
                     'welcome_inline_buttons' => ['default' => true],
@@ -332,6 +333,10 @@ final class FeatureRegistry
                     'mandatory_admin_registration' => ['default' => true],
                     'admin_assignment_enabled' => ['default' => true, 'cmd' => 'assignadmin'],
                     'admin_timed_msg_lock' => ['default' => true, 'cmd' => 'adminmute'],
+                    'anti_admin_deletion_guard' => ['default' => true],
+                    'anti_unauth_admin_promote' => ['default' => true],
+                    'anti_admin_nuke_shield' => ['default' => true],
+                    'lock_admin_promote_right' => ['default' => true],
                 ],
             ],
             'engagement_community' => [

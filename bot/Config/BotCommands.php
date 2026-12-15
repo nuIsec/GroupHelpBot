@@ -21,7 +21,8 @@ final class BotCommands
     {
         return [
             ['command' => 'start', 'description' => 'Start & bot overview'],
-            ['command' => 'admin', 'description' => 'Open 50-button inline Admin Panel'],
+            ['command' => 'mypanel', 'description' => 'Open your personal control panel'],
+            ['command' => 'admin', 'description' => 'Bot Administrator control panel'],
             ['command' => 'help', 'description' => 'Browse commands & modules'],
             ['command' => 'lang', 'description' => 'Switch language (8 languages)'],
             ['command' => 'rules', 'description' => 'Read group rules'],
@@ -35,7 +36,7 @@ final class BotCommands
             ['command' => 'captcha', 'description' => 'Toggle newcomer CAPTCHA'],
             ['command' => 'antiraid', 'description' => 'Toggle anti-raid shield'],
             ['command' => 'forcejoin', 'description' => 'Require channel subscription'],
-            ['command' => 'features', 'description' => 'List all 310 bot features'],
+            ['command' => 'features', 'description' => 'List all 315 bot features'],
             ['command' => 'status', 'description' => 'Check bot status'],
             ['command' => 'forget', 'description' => 'Erase your personal profile cache'],
         ];
@@ -50,7 +51,8 @@ final class BotCommands
     {
         return [
             ['command' => 'start', 'description' => 'Start & bot overview'],
-            ['command' => 'admin', 'description' => 'Open 50-button inline Admin Panel'],
+            ['command' => 'mypanel', 'description' => 'Open your control panel'],
+            ['command' => 'admin', 'description' => 'Bot Administrator control panel'],
             ['command' => 'help', 'description' => 'Browse commands & modules'],
             ['command' => 'lang', 'description' => 'Switch language (8 languages)'],
             ['command' => 'regadmin', 'description' => 'Complete mandatory admin registration'],
@@ -77,7 +79,13 @@ final class BotCommands
             ['command' => 'setwelcome', 'description' => 'Set group welcome message'],
             ['command' => 'setrules', 'description' => 'Set group rules'],
             ['command' => 'autointeract', 'description' => 'Toggle automatic chat interaction'],
-            ['command' => 'features', 'description' => 'List all 310 bot features'],
+            ['command' => 'addinteract', 'description' => 'Add user/admin/channel auto-reply rule'],
+            ['command' => 'interacts', 'description' => 'Manage auto-interaction rules'],
+            ['command' => 'delinteract', 'description' => 'Delete an auto-interaction rule'],
+            ['command' => 'setbotname', 'description' => 'Change bot display name (Bot Admin)'],
+            ['command' => 'setbotlang', 'description' => 'Change default bot language (Bot Admin)'],
+            ['command' => 'setboticon', 'description' => 'Set bot icon above menu (Bot Admin)'],
+            ['command' => 'features', 'description' => 'List all 315 bot features'],
         ];
     }
 

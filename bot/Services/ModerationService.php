@@ -336,13 +336,17 @@ final class ModerationService
             return;
         }
 
+        $lang = $this->settings->getChatLanguage($chatId);
         $title = InputValidator::escapeHtml((string) ($chat['title'] ?? (string) $chatId));
         $dur = $durationSec > 0 ? ' (' . InputValidator::formatDuration($durationSec) . ')' : '';
-        $text = "🛡️ <b>[LOG: {$action}{$dur}]</b>\n"
-            . "• Chat: <b>{$title}</b> (<code>{$chatId}</code>)\n"
-            . "• Target: <code>{$targetId}</code>\n"
-            . "• Actor: <code>{$actorId}</code>\n"
-            . "• Reason: " . ($reason !== '' ? InputValidator::escapeHtml($reason) : '-');
+        $text = $this->i18n->get($lang, 'log_mod_entry', [
+            'action' => strtoupper($action) . $dur,
+            'chat' => $title,
+            'chat_id' => $chatId,
+            'target' => $targetId,
+            'actor' => $actorId,
+            'reason' => $reason !== '' ? InputValidator::escapeHtml($reason) : '-',
+        ]);
 
         $this->api->sendMessage($logId, $text);
     }
